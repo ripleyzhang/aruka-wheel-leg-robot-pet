@@ -1,4 +1,5 @@
 #include "voice.h"
+#include "audio/audio_player.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@
 #include "esp_mn_speech_commands.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 #include "model_path.h"
 
 #define SAMPLE_RATE 16000
@@ -26,6 +28,20 @@ static esp_codec_dev_handle_t s_mic = NULL;
 static const esp_afe_sr_iface_t * s_afe = NULL;
 static esp_afe_sr_data_t * s_afe_data = NULL;
 static srmodel_list_t * s_models = NULL;
+static const esp_mn_iface_t *s_mn;
+static model_iface_data_t *s_mn_data;
+static EventGroupHandle_t s_ready;
+#define FEED_READY BIT0
+#define DETECT_READY BIT1
+#define START_FAILED BIT2
+
+static const char *s_commands[] = {
+    "WISH COMPLETED", "WHAT IS MY NEXT TASK", "REMIND ME LATER",
+    "GRANT MY WISH", "THANK YOU"
+};
+static const char *s_fallbacks[] = {
+    "COMPLETE TASK", "NEXT TASK", "NOT NOW", "GRANT WISH", "THANKS"
+};
 
 // continuously capture microphone data.
 static void audio_feed_task(void * arg) {
@@ -38,11 +54,13 @@ static void audio_feed_task(void * arg) {
 
   if (!buffer) {
     ESP_LOGE(TAG, "Cannot allocate feed buffer");
+    xEventGroupSetBits(s_ready, START_FAILED);
     vTaskDelete(NULL);
     return;
   }
 
   ESP_LOGI(TAG, "Audio feed started: %d samples, %d channels", chunk, channels);
+  xEventGroupSetBits(s_ready, FEED_READY);
 
   while (1) {
     int ret = esp_codec_dev_read(s_mic, buffer, bytes);
@@ -84,22 +102,47 @@ static esp_err_t init_multinet(const esp_mn_iface_t ** out_mn,
     return ESP_ERR_NO_MEM;
   }
 
-  // Initialize the custom command list.
-  ESP_ERROR_CHECK(esp_mn_commands_alloc(mn, data));
-  ESP_ERROR_CHECK(esp_mn_commands_clear());
+  esp_err_t ret = esp_mn_commands_alloc(mn, data);
+  if (ret != ESP_OK) {
+    mn->destroy(data);
+    return ret;
+  }
+  ret = esp_mn_commands_clear();
+  for (int i = 0; ret == ESP_OK && i < 5; ++i) {
+    ret = esp_mn_commands_add(i + 1, s_commands[i]);
+  }
+  if (ret != ESP_OK) goto command_failure;
 
-  // MultiNet6 English command phrases.
-  ESP_ERROR_CHECK(esp_mn_commands_add(1, "BE HAPPY"));
-  ESP_ERROR_CHECK(esp_mn_commands_add(2, "BE ANGRY"));
-  ESP_ERROR_CHECK(esp_mn_commands_add(3, "GO TO SLEEP"));
-  ESP_ERROR_CHECK(esp_mn_commands_add(4, "WAKE UP"));
-
-  // Apply command changes to the recognition model.
-  esp_mn_error_t * cmd_error = esp_mn_commands_update();
-
-  if (cmd_error != NULL) {
-    ESP_LOGE(TAG, "Failed to apply speech commands");
-    return ESP_FAIL;
+  // The installed API returns an error-list pointer, not esp_err_t.
+  esp_mn_error_t *errors = esp_mn_commands_update();
+  if (errors) {
+    bool rejected[5] = {false};
+    for (int i = 0; i < errors->num; ++i) {
+      esp_mn_phrase_t *phrase = errors->phrases[i];
+      ESP_LOGW(TAG, "MultiNet rejected phrase: %s", phrase->string);
+      if (phrase->command_id >= 1 && phrase->command_id <= 5) {
+        rejected[phrase->command_id - 1] = true;
+      }
+    }
+    // Copy rejection IDs before modifying the linked list (invalidates phrases).
+    for (int i = 0; i < 5; ++i) {
+      if (rejected[i]) {
+        ret = esp_mn_commands_modify(s_commands[i], s_fallbacks[i]);
+        if (ret != ESP_OK) goto command_failure;
+        s_commands[i] = s_fallbacks[i];
+      }
+    }
+    errors = esp_mn_commands_update();
+    if (errors) {
+      for (int i = 0; i < errors->num; ++i) {
+        ESP_LOGE(TAG, "MultiNet rejected fallback: %s", errors->phrases[i]->string);
+      }
+      ret = ESP_ERR_NOT_SUPPORTED;
+      goto command_failure;
+    }
+  }
+  for (int i = 0; i < 5; ++i) {
+    ESP_LOGI(TAG, "Registered command %d: %s", i + 1, s_commands[i]);
   }
 
   mn->print_active_speech_commands(data);
@@ -109,49 +152,29 @@ static esp_err_t init_multinet(const esp_mn_iface_t ** out_mn,
 
   ESP_LOGI(TAG, "MultiNet initialized successfully");
   return ESP_OK;
+
+command_failure:
+  esp_mn_commands_free();
+  mn->destroy(data);
+  return ret;
 }
 
-static void execute_voice_command(int command_id) {
-  aruka_event_type_t event;
-
-  switch (command_id) {
-    case 1:
-      ESP_LOGI(TAG, "Command: BE HAPPY");
-      event = ARUKA_EVENT_CMD_HAPPY;
-      break;
-    case 2:
-      ESP_LOGI(TAG, "Command: BE ANGRY");
-      event = ARUKA_EVENT_CMD_ANGRY;
-      break;
-    case 3:
-      ESP_LOGI(TAG, "Command: GO TO SLEEP");
-      event = ARUKA_EVENT_CMD_SLEEP;
-      break;
-    case 4:
-      ESP_LOGI(TAG, "Command: WAKE UP");
-      event = ARUKA_EVENT_CMD_WAKE_UP;
-      break;
-    default:
-      ESP_LOGW(TAG, "Unknown command ID: %d", command_id);
-      return;
-  }
-
-  esp_err_t ret = aruka_behavior_post_event(event);
-
-  if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "Failed to post command event: %s", esp_err_to_name(ret));
-  }
+static esp_err_t execute_voice_command(int command_id, uint32_t session) {
+  static const aruka_event_type_t events[] = {
+      ARUKA_EVENT_TASK_COMPLETION_REQUESTED,
+      ARUKA_EVENT_NEXT_TASK_REQUESTED,
+      ARUKA_EVENT_REMIND_LATER_REQUESTED,
+      ARUKA_EVENT_REWARD_CLAIM_REQUESTED,
+      ARUKA_EVENT_PRAISE_RECEIVED
+  };
+  if (command_id < 1 || command_id > 5) return ESP_ERR_INVALID_ARG;
+  ESP_LOGI(TAG, "Intent detected: %s (user request)", s_commands[command_id - 1]);
+  return aruka_behavior_post_voice_event(events[command_id - 1], session);
 }
 
 static void wake_detect_task(void * arg) {
-  const esp_mn_iface_t * mn = NULL;
-  model_iface_data_t * mn_data = NULL;
-
-  if (init_multinet(&mn, &mn_data) != ESP_OK) {
-    ESP_LOGE(TAG, "MultiNet initialization failed");
-    vTaskDelete(NULL);
-    return;
-  }
+  const esp_mn_iface_t *mn = s_mn;
+  model_iface_data_t *mn_data = s_mn_data;
 
   const int afe_chunk = s_afe->get_fetch_chunksize(s_afe_data);
 
@@ -159,15 +182,20 @@ static void wake_detect_task(void * arg) {
 
   if (afe_chunk != mn_chunk) {
     ESP_LOGE(TAG, "Chunk mismatch: AFE=%d MultiNet=%d", afe_chunk, mn_chunk);
-    mn->destroy(mn_data);
+    xEventGroupSetBits(s_ready, START_FAILED);
     vTaskDelete(NULL);
     return;
   }
 
   bool listening = false;
+  bool suppressed = false;
+  uint32_t generation = aruka_audio_generation();
+  uint32_t session = 0;
+  uint32_t pending_timeout = 0;
 
   ESP_LOGI(TAG, "Voice recognition ready");
   ESP_LOGI(TAG, "Say 'Hi ESP'");
+  xEventGroupSetBits(s_ready, DETECT_READY);
 
   while (1) {
     afe_fetch_result_t * result = s_afe->fetch(s_afe_data);
@@ -177,19 +205,42 @@ static void wake_detect_task(void * arg) {
       break;
     }
 
-    // WakeNet: enter the listening state.
-    if (result->wakeup_state == WAKENET_DETECTED) {
-      ESP_LOGI(TAG, "WAKE WORD DETECTED!");
-
-      mn->clean(mn_data);
-      listening = true;
-
-      esp_err_t ret = aruka_behavior_post_event(ARUKA_EVENT_WAKE_WORD);
-
-      if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to post wake event: %s", esp_err_to_name(ret));
+    // Keep capture/AFE running during playback, but discard all recognition.
+    // Generation detects even a short failed/missing-clip playback between fetches.
+    uint32_t current_generation = aruka_audio_generation();
+    bool busy = aruka_audio_is_busy();
+    if (busy || current_generation != generation || suppressed) {
+      if (listening) pending_timeout = session;
+      listening = false;
+      if (!suppressed || !busy) {
+        mn->clean(mn_data);
+        s_afe->enable_wakenet(s_afe_data);
       }
+      generation = current_generation;
+      suppressed = busy;
+      if (pending_timeout && aruka_behavior_post_voice_event(
+              ARUKA_EVENT_COMMAND_TIMEOUT, pending_timeout) == ESP_OK) pending_timeout = 0;
+      continue;
+    }
+    if (pending_timeout) {
+      if (aruka_behavior_post_voice_event(ARUKA_EVENT_COMMAND_TIMEOUT, pending_timeout) == ESP_OK)
+        pending_timeout = 0;
+      // Do not start a fresh wake session until its predecessor is closed.
+      continue;
+    }
 
+    // One wake session authorizes at most one command intent.
+    if (!listening && result->wakeup_state == WAKENET_DETECTED) {
+      if (++session == 0) ++session;
+      mn->clean(mn_data);
+      esp_err_t ret = aruka_behavior_post_voice_event(ARUKA_EVENT_WAKE_WORD, session);
+      if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Wake event rejected: %s", esp_err_to_name(ret));
+        s_afe->enable_wakenet(s_afe_data);
+        continue;
+      }
+      listening = true;
+      ESP_LOGI(TAG, "WAKE WORD DETECTED! session=%lu", (unsigned long)session);
       ESP_LOGI(TAG, "Waiting for voice command...");
     }
 
@@ -213,7 +264,16 @@ static void wake_detect_task(void * arg) {
                  cmd->phrase_id[0],
                  (double)cmd->prob[0]);
 
-        execute_voice_command(command_id);
+        esp_err_t ret = ESP_ERR_INVALID_STATE;
+        if (!aruka_audio_is_busy() && aruka_audio_generation() == generation) {
+          ret = execute_voice_command(command_id, session);
+        }
+        if (ret != ESP_OK) {
+          ESP_LOGW(TAG, "Command intent not delivered: %s", esp_err_to_name(ret));
+          pending_timeout = session;
+        }
+      } else {
+        pending_timeout = session;
       }
 
       // Single-command mode:
@@ -230,20 +290,21 @@ static void wake_detect_task(void * arg) {
 
       listening = false;
       s_afe->enable_wakenet(s_afe_data);
-      esp_err_t ret = aruka_behavior_post_event(ARUKA_EVENT_COMMAND_TIMEOUT);
-
-      if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to post timeout event: %s", esp_err_to_name(ret));
-      }
+      pending_timeout = session;
       ESP_LOGI(TAG, "Waiting for wake word...");
     }
   }
 
-  mn->destroy(mn_data);
+  if (listening) {
+    aruka_behavior_post_voice_event(ARUKA_EVENT_COMMAND_TIMEOUT, session);
+  }
+  // Do not destroy AFE while the independent capture task is feeding it.
+  ESP_LOGE(TAG, "Voice recognition stopped; restart required");
   vTaskDelete(NULL);
 }
 
 esp_err_t aruka_voice_init(void) {
+  if (s_mic) return ESP_ERR_INVALID_STATE;
   ESP_LOGI(TAG, "Initializing ESP-SR WakeNet...");
 
   // Initialize the onboard microphone.
@@ -284,6 +345,7 @@ esp_err_t aruka_voice_init(void) {
   }
 
   config->wakenet_init = true;
+  ESP_LOGI(TAG, "AFE input M (no playback reference); half-duplex output suppression enabled");
 
   if (!config->wakenet_model_name) {
     ESP_LOGE(TAG, "No WakeNet model selected");
@@ -309,6 +371,11 @@ esp_err_t aruka_voice_init(void) {
     return ESP_FAIL;
   }
 
+  esp_err_t ret = init_multinet(&s_mn, &s_mn_data);
+  if (ret != ESP_OK) return ret;
+  s_ready = xEventGroupCreate();
+  if (!s_ready) return ESP_ERR_NO_MEM;
+
   BaseType_t feed_ok = xTaskCreatePinnedToCore(
       audio_feed_task, "aruka_audio_feed", 8192, NULL, 5, NULL, 0);
 
@@ -325,6 +392,15 @@ esp_err_t aruka_voice_init(void) {
     return ESP_ERR_NO_MEM;
   }
 
+  // Readiness is signaled by the real tasks, never a guessed startup delay.
+  // Check failure separately because wait-for-all must not wait for START_FAILED.
+  EventBits_t ready = xEventGroupWaitBits(s_ready, FEED_READY | DETECT_READY,
+                                         pdFALSE, pdTRUE, pdMS_TO_TICKS(10000));
+  if ((ready & START_FAILED) || (ready & (FEED_READY | DETECT_READY)) !=
+      (FEED_READY | DETECT_READY)) {
+    ESP_LOGE(TAG, "Voice task startup failed/timed out");
+    return ESP_FAIL;
+  }
   ESP_LOGI(TAG, "Aruka voice system initialized");
 
   return ESP_OK;

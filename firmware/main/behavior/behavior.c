@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #include "esp_log.h"
+#include "sdkconfig.h"
+#include "voice/audio/audio_player.h"
 #include "expression/expression.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -23,6 +25,28 @@ static aruka_wish_state_t s_wish_state = ARUKA_WISH_NONE;
 static aruka_interaction_t s_interaction = ARUKA_INTERACTION_WAITING_FOR_WAKE;
 
 static bool s_task_completed[REQUEST_COUNT] = {false};
+
+// Local simulation metadata, never a replacement for confirmed task records.
+static uint8_t s_active_request;
+static bool s_request_armed;
+static TickType_t s_armed_at;
+static uint32_t s_session_id;
+static uint8_t s_session_request;
+static uint32_t s_presentation;
+static uint32_t s_session_presentation;
+
+typedef enum { AUDIO_ONLY, ARM_REQUEST, END_CYCLE } audio_action_t;
+typedef struct {
+  aruka_audio_clip_t clips[2];
+  size_t count;
+  audio_action_t action;
+  uint8_t slot;
+} dialogue_t;
+static uint32_t s_audio_serial;
+static uint32_t s_pending_audio;
+static dialogue_t s_dialogue;
+static dialogue_t s_deferred;
+static bool s_has_deferred;
 
 static const char * wish_state_name(aruka_wish_state_t state) {
   switch (state) {
@@ -116,6 +140,95 @@ static void refresh_face(void) {
   }
 }
 
+static void finish_cycle(void) {
+  s_wish_state = ARUKA_WISH_NONE;
+  reset_task_progress();
+  s_active_request = 0;
+  s_request_armed = false;
+  s_presentation++;
+  ESP_LOGI(TAG, "NANIKA -> ALLUKA; local cycle ended");
+  refresh_face();
+}
+
+static void finish_dialogue(dialogue_t dialogue, esp_err_t status) {
+  if (status != ESP_OK) {
+    ESP_LOGW(TAG, "Dialogue unavailable/failed: %s; using logged Request in local demo",
+             esp_err_to_name(status));
+  }
+  if (dialogue.action == END_CYCLE && s_wish_state == ARUKA_WISH_GRANTED) {
+    finish_cycle();
+  } else if (dialogue.action == ARM_REQUEST &&
+             s_wish_state == ARUKA_WISH_REQUESTING &&
+             dialogue.slot >= 1 && dialogue.slot <= REQUEST_COUNT &&
+             s_active_request == dialogue.slot && !s_task_completed[dialogue.slot - 1]) {
+    // The prompt was attempted and the active Request is presented in the log.
+    // Missing speech assets do not prevent serial-driven local logic tests.
+    s_request_armed = true;
+    s_armed_at = xTaskGetTickCount();
+    s_presentation++;
+    ESP_LOGI(TAG, "Active Request: %u; armed after prompt; cooldown=%d ms",
+             s_active_request, CONFIG_ARUKA_VOC04_COMPLETION_COOLDOWN_MS);
+  }
+}
+
+static void submit_dialogue(dialogue_t dialogue) {
+  s_dialogue = dialogue;
+  if (++s_audio_serial == 0) ++s_audio_serial;
+  s_pending_audio = s_audio_serial;
+  esp_err_t ret = aruka_audio_play_sequence(dialogue.clips, dialogue.count, s_pending_audio);
+  if (ret != ESP_OK) {
+    s_pending_audio = 0;
+    finish_dialogue(dialogue, ret);
+  }
+}
+
+static void speak(aruka_audio_clip_t first, int second, audio_action_t action) {
+  dialogue_t dialogue = {.clips = {first}, .count = 1, .action = action,
+                         .slot = s_active_request};
+  if (second >= 0) {
+    dialogue.clips[1] = (aruka_audio_clip_t)second;
+    dialogue.count = 2;
+  }
+  if (action == ARM_REQUEST) s_request_armed = false;
+  if (s_pending_audio) {
+    // Coalesce newer state-driven dialogue; never build a backlog of old prompts.
+    s_deferred = dialogue;
+    s_has_deferred = true;
+  } else {
+    submit_dialogue(dialogue);
+  }
+}
+
+static void poll_audio(void) {
+  aruka_audio_result_t result;
+  if (!aruka_audio_take_result(&result)) return;
+  if (!s_pending_audio || result.token != s_pending_audio) {
+    ESP_LOGW(TAG, "Ignoring stale audio completion token=%lu", (unsigned long)result.token);
+    return;
+  }
+  s_pending_audio = 0;
+  if (s_has_deferred) {
+    s_has_deferred = false;
+    submit_dialogue(s_deferred);
+  } else {
+    finish_dialogue(s_dialogue, result.status);
+  }
+  log_status();
+}
+
+static void select_active_request(void) {
+  s_active_request = 0;
+  s_request_armed = false;
+  s_presentation++;
+  for (int i = 0; i < REQUEST_COUNT; ++i) {
+    if (!s_task_completed[i]) {
+      s_active_request = i + 1;
+      ESP_LOGI(TAG, "Active Request: %u (local simulated task slot)", s_active_request);
+      break;
+    }
+  }
+}
+
 static esp_err_t post_event(aruka_event_t event) {
   if (s_event_queue == NULL) {
     ESP_LOGE(TAG, "Event queue not initialized");
@@ -155,6 +268,22 @@ esp_err_t aruka_behavior_post_task_confirmed(uint8_t task_id) {
   return post_event(event);
 }
 
+esp_err_t aruka_behavior_post_voice_event(aruka_event_type_t type, uint32_t interaction_id) {
+  if (!interaction_id) return ESP_ERR_INVALID_ARG;
+  switch (type) {
+    case ARUKA_EVENT_WAKE_WORD:
+    case ARUKA_EVENT_COMMAND_TIMEOUT:
+    case ARUKA_EVENT_TASK_COMPLETION_REQUESTED:
+    case ARUKA_EVENT_NEXT_TASK_REQUESTED:
+    case ARUKA_EVENT_REMIND_LATER_REQUESTED:
+    case ARUKA_EVENT_REWARD_CLAIM_REQUESTED:
+    case ARUKA_EVENT_PRAISE_RECEIVED:
+      return post_event((aruka_event_t){.type = type, .interaction_id = interaction_id});
+    default:
+      return ESP_ERR_INVALID_ARG;
+  }
+}
+
 static void handle_task_confirmed(uint8_t task_id) {
   if (s_wish_state != ARUKA_WISH_REQUESTING) {
     ESP_LOGW(TAG, "Task ignored: no active requesting cycle");
@@ -175,6 +304,8 @@ static void handle_task_confirmed(uint8_t task_id) {
   }
 
   s_task_completed[index] = true;
+  s_request_armed = false;
+  s_presentation++;
 
   ESP_LOGI(TAG, "Task %u confirmed!", task_id);
   ESP_LOGI(TAG, "Progress: %d/3", completed_count());
@@ -187,18 +318,39 @@ static void handle_task_confirmed(uint8_t task_id) {
     ESP_LOGI(TAG, "All three requests fulfilled!");
     ESP_LOGI(TAG, "WISH READY: reward can now be claimed");
 
-    // EXP-03: Show Nanika's black face.
+    s_active_request = 0;
     refresh_face();
+    speak(ARUKA_CLIP_WISH_READY, -1, AUDIO_ONLY);
   }
   else {
     ESP_LOGI(TAG, "ALLUKA: Thank you!");
 
-    // EXP-04 will add temporary DELIGHTED
-    // animation after task completion.
+    select_active_request();
+    speak(ARUKA_CLIP_THANKS,
+          completed_count() == 2 ? ARUKA_CLIP_LAST : ARUKA_CLIP_NEXT, ARM_REQUEST);
   }
 }
 
 static void handle_event(aruka_event_t event) {
+  bool voice_intent = event.type == ARUKA_EVENT_TASK_COMPLETION_REQUESTED ||
+      event.type == ARUKA_EVENT_NEXT_TASK_REQUESTED ||
+      event.type == ARUKA_EVENT_REMIND_LATER_REQUESTED ||
+      event.type == ARUKA_EVENT_REWARD_CLAIM_REQUESTED ||
+      (event.type == ARUKA_EVENT_PRAISE_RECEIVED && event.interaction_id);
+  if (voice_intent) {
+    if (s_interaction != ARUKA_INTERACTION_LISTENING ||
+        event.interaction_id != s_session_id) {
+      ESP_LOGW(TAG, "Voice intent rejected: no matching wake session");
+      return;
+    }
+    // Consume the session before any state transition or response is queued.
+    s_interaction = ARUKA_INTERACTION_WAITING_FOR_WAKE;
+    refresh_face();
+    if (aruka_audio_is_busy() || s_pending_audio) {
+      ESP_LOGW(TAG, "Voice intent rejected: dialogue in progress");
+      return;
+    }
+  }
   switch (event.type) {
     case ARUKA_EVENT_CYCLE_START:
 
@@ -213,7 +365,46 @@ static void handle_event(aruka_event_t event) {
       ESP_LOGI(TAG, "New Wish Cycle started");
       ESP_LOGI(TAG, "Persona: ALLUKA");
 
+      select_active_request();
       refresh_face();
+      speak(ARUKA_CLIP_ASK, -1, ARM_REQUEST);
+      break;
+
+    case ARUKA_EVENT_TASK_COMPLETION_REQUESTED:
+#ifdef CONFIG_ARUKA_VOC04_LOCAL_SIMULATION
+      if (s_wish_state != ARUKA_WISH_REQUESTING || !s_request_armed ||
+          !s_active_request || s_session_request != s_active_request ||
+          s_session_presentation != s_presentation ||
+          (TickType_t)(xTaskGetTickCount() - s_armed_at) <
+              pdMS_TO_TICKS(CONFIG_ARUKA_VOC04_COMPLETION_COOLDOWN_MS)) {
+        ESP_LOGW(TAG, "Completion rejected: inactive/unarmed Request, stale session, or cooldown");
+        break;
+      }
+      s_request_armed = false;
+      ESP_LOGI(TAG, "Task %u completion requested", s_active_request);
+      ESP_LOGI(TAG, "Task %u confirmed locally (simulation only)", s_active_request);
+      handle_task_confirmed(s_active_request);
+#else
+      ESP_LOGW(TAG, "Completion request requires INT-03 confirmation; local acceptance disabled");
+#endif
+      break;
+
+    case ARUKA_EVENT_NEXT_TASK_REQUESTED:
+      if (s_wish_state != ARUKA_WISH_REQUESTING || !s_active_request) {
+        ESP_LOGW(TAG, "No active Request to repeat");
+        break;
+      }
+      ESP_LOGI(TAG, "Repeating active Request: %u", s_active_request);
+      speak(ARUKA_CLIP_REPEAT, -1, ARM_REQUEST);
+      break;
+
+    case ARUKA_EVENT_REMIND_LATER_REQUESTED:
+      if (s_wish_state == ARUKA_WISH_REQUESTING && s_active_request) {
+        ESP_LOGI(TAG, "Request %u postponed; no future reminder scheduled", s_active_request);
+        speak(ARUKA_CLIP_REMINDER, -1, ARM_REQUEST);
+      } else {
+        ESP_LOGW(TAG, "No active Request to postpone");
+      }
       break;
 
     case ARUKA_EVENT_TASK_CONFIRMED:
@@ -221,6 +412,13 @@ static void handle_event(aruka_event_t event) {
       handle_task_confirmed(event.task_id);
       break;
 
+    case ARUKA_EVENT_REWARD_CLAIM_REQUESTED:
+#ifndef CONFIG_ARUKA_VOC04_LOCAL_SIMULATION
+      ESP_LOGW(TAG, "Reward claim requires INT-03 confirmation; simulation disabled");
+      break;
+#endif
+      // Local acceptance uses the same existing confirmed reward transition.
+      /* fall through */
     case ARUKA_EVENT_REWARD_CLAIMED:
 
       if (s_wish_state != ARUKA_WISH_READY) {
@@ -235,6 +433,7 @@ static void handle_event(aruka_event_t event) {
 
       // EXP-03: Keep Nanika, change mouth shape.
       refresh_face();
+      speak(ARUKA_CLIP_WISH_GRANTED, -1, AUDIO_ONLY);
       break;
 
     case ARUKA_EVENT_PRAISE_RECEIVED:
@@ -244,23 +443,36 @@ static void handle_event(aruka_event_t event) {
         break;
       }
 
-      ESP_LOGI(TAG, "NANIKA: Thank you!");
-      ESP_LOGI(TAG, "NANIKA -> ALLUKA");
-
-      s_wish_state = ARUKA_WISH_NONE;
-      reset_task_progress();
-
-      // EXP-03: Return to Alluka's white face.
+      if ((s_pending_audio && s_dialogue.action == END_CYCLE) ||
+          (s_has_deferred && s_deferred.action == END_CYCLE)) {
+        ESP_LOGW(TAG, "Praise acknowledgement already pending");
+        break;
+      }
+      ESP_LOGI(TAG, "NANIKA: Thank you! Returning after acknowledgement");
+      s_interaction = ARUKA_INTERACTION_WAITING_FOR_WAKE;
       refresh_face();
+      speak(ARUKA_CLIP_SATISFIED, -1, END_CYCLE);
       break;
 
     case ARUKA_EVENT_WAKE_WORD:
 
+      if (event.interaction_id && s_session_id &&
+          (int32_t)(event.interaction_id - s_session_id) <= 0) {
+        ESP_LOGW(TAG, "Wake rejected: stale/replayed session");
+        break;
+      }
       if (s_interaction == ARUKA_INTERACTION_LISTENING) {
         ESP_LOGW(TAG, "Already listening; ignoring wake");
         break;
       }
 
+      if (aruka_audio_is_busy() || s_pending_audio) {
+        ESP_LOGW(TAG, "Wake ignored during dialogue");
+        break;
+      }
+      s_session_id = event.interaction_id;
+      s_session_request = s_request_armed ? s_active_request : 0;
+      s_session_presentation = s_presentation;
       s_interaction = ARUKA_INTERACTION_LISTENING;
 
       ESP_LOGI(TAG, "Voice interaction started");
@@ -272,7 +484,8 @@ static void handle_event(aruka_event_t event) {
 
     case ARUKA_EVENT_COMMAND_TIMEOUT:
 
-      if (s_interaction != ARUKA_INTERACTION_LISTENING) {
+      if (s_interaction != ARUKA_INTERACTION_LISTENING ||
+          (event.interaction_id && event.interaction_id != s_session_id)) {
         ESP_LOGW(TAG, "Timeout ignored: not listening");
         break;
       }
@@ -317,9 +530,12 @@ static void behavior_task(void * arg) {
   ESP_LOGI(TAG, "Behavior task started");
 
   while (1) {
-    if (xQueueReceive(s_event_queue, &event, portMAX_DELAY) == pdTRUE) {
+    if (xQueueReceive(s_event_queue, &event, pdMS_TO_TICKS(50)) == pdTRUE) {
+      // Consume a finished prompt before considering a fresh queued wake.
+      poll_audio();
       handle_event(event);
     }
+    poll_audio();
   }
 }
 

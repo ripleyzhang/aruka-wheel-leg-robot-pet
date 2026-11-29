@@ -6,6 +6,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "voice/voice.h"
+#include "voice/audio/audio_player.h"
+#include "sdkconfig.h"
 
 static const char * TAG = "ARUKA";
 
@@ -68,6 +70,10 @@ void app_main(void) {
 
   ESP_ERROR_CHECK(aruka_expression_init());
   ESP_ERROR_CHECK(aruka_behavior_init());
+  esp_err_t audio_ret = aruka_audio_player_init();
+  if (audio_ret != ESP_OK) {
+    ESP_LOGW(TAG, "Dialogue playback init: %s; voice will still start", esp_err_to_name(audio_ret));
+  }
 
 #if INT02_MOCK_TEST
 
@@ -86,6 +92,10 @@ void app_main(void) {
   ESP_ERROR_CHECK(aruka_voice_init());
 
   ESP_LOGI(TAG, "Voice interaction ready");
+#ifdef CONFIG_ARUKA_VOC04_LOCAL_SIMULATION
+  ESP_LOGW(TAG, "VOC-04 LOCAL SIMULATION: volatile task slots; no real reward fulfillment");
+  ESP_ERROR_CHECK(aruka_behavior_post_event(ARUKA_EVENT_CYCLE_START));
+#endif
 
 #endif
 

@@ -11,7 +11,7 @@ typedef enum {
 
   // Existing voice events
   ARUKA_EVENT_WAKE_WORD,
-  ARUKA_EVENT_CMD_HAPPY,    // Legacy, to be removed in VOC-04
+  ARUKA_EVENT_CMD_HAPPY,    // Compatibility only; not registered by Voice
   ARUKA_EVENT_CMD_ANGRY,    // Legacy
   ARUKA_EVENT_CMD_SLEEP,    // Legacy
   ARUKA_EVENT_CMD_WAKE_UP,  // Legacy
@@ -23,6 +23,11 @@ typedef enum {
   ARUKA_EVENT_REWARD_CLAIMED,
   ARUKA_EVENT_PRAISE_RECEIVED,
 
+  ARUKA_EVENT_TASK_COMPLETION_REQUESTED,
+  ARUKA_EVENT_NEXT_TASK_REQUESTED,
+  ARUKA_EVENT_REMIND_LATER_REQUESTED,
+  ARUKA_EVENT_REWARD_CLAIM_REQUESTED,
+
   ARUKA_EVENT_COUNT
 } aruka_event_type_t;
 
@@ -31,6 +36,7 @@ typedef enum {
 typedef struct {
   aruka_event_type_t type;
   uint8_t task_id;
+  uint32_t interaction_id; // Voice wake session; zero reserved for mock events.
 } aruka_event_t;
 
 // Wish Cycle state.
@@ -59,3 +65,7 @@ esp_err_t aruka_behavior_post_event(aruka_event_type_t type);
 // Publish a confirmed task completion (task_id: 1-3).
 // INT-02 uses this with mock data.
 esp_err_t aruka_behavior_post_task_confirmed(uint8_t task_id);
+
+// Voice publishes a monotonically numbered wake session and at most one intent.
+// A stale session cannot complete a newly armed task.
+esp_err_t aruka_behavior_post_voice_event(aruka_event_type_t type, uint32_t interaction_id);
