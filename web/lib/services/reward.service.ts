@@ -23,7 +23,14 @@ export async function updateReward(id:string,input:RewardInput):Promise<Reward>{
 }
 export async function deleteReward(id:string){const {error}=await getDatabase().rpc("delete_reward",{p_id:id});if(error)dbError(error);return {deleted:true};}
 export async function redeemReward(id:string):Promise<{reward:Reward;points_balance:number}>{
+  const {data,error}=await getDatabase().rpc("redeem_reward_with_feedback",{p_reward_id:id});if(error)dbError(error);
+  return redemptionResult(data);
+}
+export async function redeemRewardForDevice(id:string):Promise<{reward:Reward;points_balance:number}>{
   const {data,error}=await getDatabase().rpc("redeem_reward",{reward_id:id});if(error)dbError(error);
+  return redemptionResult(data);
+}
+function redemptionResult(data:unknown):{reward:Reward;points_balance:number}{
   if(!data||typeof data!=="object"||Array.isArray(data)||!("reward" in data)||!("points_balance" in data))throw new AppError("DATABASE_ERROR","Unexpected redemption result.",500);
   const raw=data.reward;if(!raw||typeof raw!=="object"||!("id" in raw))throw new AppError("DATABASE_ERROR","Unexpected redemption result.",500);
   return {reward:map(raw as Row),points_balance:Number(data.points_balance)};

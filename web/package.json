@@ -8,7 +8,11 @@
     "start": "next start",
     "lint": "eslint",
     "check:db": "node --env-file=.env.local scripts/check-db.mjs",
-    "test:db": "node --env-file=.env.local scripts/test-db.mjs"
+    "test:db": "node --env-file=.env.local scripts/test-db.mjs",
+    "device:provision": "node --env-file=.env.local scripts/device-admin.mjs provision",
+    "device:rotate": "node --env-file=.env.local scripts/device-admin.mjs rotate",
+    "device:revoke": "node --env-file=.env.local scripts/device-admin.mjs revoke",
+    "device:simulate": "node scripts/device-simulator.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

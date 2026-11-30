@@ -101,6 +101,7 @@ export type Database = {
           executed_at: string | null
           expires_at: string | null
           id: string
+          idempotency_key: string | null
           payload: Json
           result: Json | null
           status: Database["public"]["Enums"]["robot_command_status"]
@@ -113,6 +114,7 @@ export type Database = {
           executed_at?: string | null
           expires_at?: string | null
           id?: string
+          idempotency_key?: string | null
           payload?: Json
           result?: Json | null
           status?: Database["public"]["Enums"]["robot_command_status"]
@@ -125,6 +127,7 @@ export type Database = {
           executed_at?: string | null
           expires_at?: string | null
           id?: string
+          idempotency_key?: string | null
           payload?: Json
           result?: Json | null
           status?: Database["public"]["Enums"]["robot_command_status"]
@@ -146,6 +149,7 @@ export type Database = {
           device_token_hash: string | null
           id: string
           last_seen_at: string | null
+          revoked_at: string | null
         }
         Insert: {
           created_at?: string
@@ -153,6 +157,7 @@ export type Database = {
           device_token_hash?: string | null
           id?: string
           last_seen_at?: string | null
+          revoked_at?: string | null
         }
         Update: {
           created_at?: string
@@ -160,11 +165,13 @@ export type Database = {
           device_token_hash?: string | null
           id?: string
           last_seen_at?: string | null
+          revoked_at?: string | null
         }
         Relationships: []
       }
       robot_events: {
         Row: {
+          client_event_id: string | null
           device_id: string
           event_type: string
           id: string
@@ -176,6 +183,7 @@ export type Database = {
           timestamp: string
         }
         Insert: {
+          client_event_id?: string | null
           device_id: string
           event_type: string
           id?: string
@@ -187,6 +195,7 @@ export type Database = {
           timestamp: string
         }
         Update: {
+          client_event_id?: string | null
           device_id?: string
           event_type?: string
           id?: string
@@ -356,7 +365,33 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      ack_robot_command: {
+        Args: { p_command_id: string; p_device_id: string }
+        Returns: {
+          acknowledged_at: string | null
+          command_type: string
+          created_at: string
+          device_id: string
+          executed_at: string | null
+          expires_at: string | null
+          id: string
+          idempotency_key: string | null
+          payload: Json
+          result: Json | null
+          status: Database["public"]["Enums"]["robot_command_status"]
+        }
+        SetofOptions: {
+          from: "*"
+          to: "robot_commands"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
       complete_task: { Args: { task_id: string }; Returns: Json }
+      complete_task_with_feedback: {
+        Args: { p_task_id: string }
+        Returns: Json
+      }
       create_reward: {
         Args: { p_points_cost: number; p_title: string }
         Returns: {
@@ -410,8 +445,61 @@ export type Database = {
       }
       delete_reward: { Args: { p_id: string }; Returns: boolean }
       delete_task: { Args: { p_id: string }; Returns: boolean }
+      finish_robot_command: {
+        Args: {
+          p_command_id: string
+          p_device_id: string
+          p_result: Json
+          p_status: Database["public"]["Enums"]["robot_command_status"]
+        }
+        Returns: {
+          acknowledged_at: string | null
+          command_type: string
+          created_at: string
+          device_id: string
+          executed_at: string | null
+          expires_at: string | null
+          id: string
+          idempotency_key: string | null
+          payload: Json
+          result: Json | null
+          status: Database["public"]["Enums"]["robot_command_status"]
+        }
+        SetofOptions: {
+          from: "*"
+          to: "robot_commands"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
       get_points_balance: { Args: never; Returns: number }
+      materialize_due_reminders: {
+        Args: { p_device_id: string }
+        Returns: {
+          acknowledged_at: string | null
+          command_type: string
+          created_at: string
+          device_id: string
+          executed_at: string | null
+          expires_at: string | null
+          id: string
+          idempotency_key: string | null
+          payload: Json
+          result: Json | null
+          status: Database["public"]["Enums"]["robot_command_status"]
+        }[]
+        SetofOptions: {
+          from: "*"
+          to: "robot_commands"
+          isOneToOne: false
+          isSetofReturn: true
+        }
+      }
       redeem_reward: { Args: { reward_id: string }; Returns: Json }
+      redeem_reward_with_feedback: {
+        Args: { p_reward_id: string }
+        Returns: Json
+      }
       reorder_tasks: {
         Args: {
           p_before_id: string
@@ -424,6 +512,30 @@ export type Database = {
       }
       start_task: {
         Args: { task_id: string }
+        Returns: {
+          category: Database["public"]["Enums"]["task_category"]
+          completed_at: string | null
+          created_at: string
+          deleted_at: string | null
+          due_date: string | null
+          id: string
+          reminder_time: string | null
+          reward_points: number
+          scheduled_date: string | null
+          sort_order: number
+          status: Database["public"]["Enums"]["task_status"]
+          title: string
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "tasks"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
+      start_task_with_feedback: {
+        Args: { p_task_id: string }
         Returns: {
           category: Database["public"]["Enums"]["task_category"]
           completed_at: string | null
@@ -670,3 +782,4 @@ export const Constants = {
     },
   },
 } as const
+
