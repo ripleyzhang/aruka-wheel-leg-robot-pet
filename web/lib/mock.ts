@@ -1,12 +1,7 @@
-import type { Reward, RobotEvent, RobotTelemetry } from "@/types/domain";
+import type { RobotEvent, RobotTelemetry } from "@/types/domain";
 
 const hour = 3600000;
 const anchor = new Date("2026-11-29T16:00:00Z").getTime();
-export const mockRewards: Reward[] = [
-  { id: "r1", title: "Get bubble tea", points_cost: 30, status: "available", sort_order: 0 },
-  { id: "r2", title: "Play an indie game", points_cost: 50, status: "available", sort_order: 1 },
-  { id: "r3", title: "Buy a new book", points_cost: 100, status: "available", sort_order: 2 },
-];
 export const mockTelemetry: RobotTelemetry[] = Array.from({ length: 168 }, (_, i) => {
   const time = new Date(anchor - (167 - i) * hour).toISOString();
   return {

@@ -357,6 +357,26 @@ export type Database = {
     }
     Functions: {
       complete_task: { Args: { task_id: string }; Returns: Json }
+      create_reward: {
+        Args: { p_points_cost: number; p_title: string }
+        Returns: {
+          created_at: string
+          deleted_at: string | null
+          id: string
+          points_cost: number
+          redeemed_at: string | null
+          sort_order: number
+          status: Database["public"]["Enums"]["reward_status"]
+          title: string
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "rewards"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
       create_task: {
         Args: {
           p_category: Database["public"]["Enums"]["task_category"]
@@ -388,6 +408,7 @@ export type Database = {
           isSetofReturn: false
         }
       }
+      delete_reward: { Args: { p_id: string }; Returns: boolean }
       delete_task: { Args: { p_id: string }; Returns: boolean }
       get_points_balance: { Args: never; Returns: number }
       redeem_reward: { Args: { reward_id: string }; Returns: Json }
@@ -421,6 +442,26 @@ export type Database = {
         SetofOptions: {
           from: "*"
           to: "tasks"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
+      update_reward: {
+        Args: { p_id: string; p_points_cost: number; p_title: string }
+        Returns: {
+          created_at: string
+          deleted_at: string | null
+          id: string
+          points_cost: number
+          redeemed_at: string | null
+          sort_order: number
+          status: Database["public"]["Enums"]["reward_status"]
+          title: string
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "rewards"
           isOneToOne: true
           isSetofReturn: false
         }
