@@ -357,10 +357,84 @@ export type Database = {
     }
     Functions: {
       complete_task: { Args: { task_id: string }; Returns: Json }
+      create_task: {
+        Args: {
+          p_category: Database["public"]["Enums"]["task_category"]
+          p_due_date: string
+          p_reminder_time: string
+          p_reward_points: number
+          p_scheduled_date: string
+          p_title: string
+        }
+        Returns: {
+          category: Database["public"]["Enums"]["task_category"]
+          completed_at: string | null
+          created_at: string
+          deleted_at: string | null
+          due_date: string | null
+          id: string
+          reminder_time: string | null
+          reward_points: number
+          scheduled_date: string | null
+          sort_order: number
+          status: Database["public"]["Enums"]["task_status"]
+          title: string
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "tasks"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
+      delete_task: { Args: { p_id: string }; Returns: boolean }
       get_points_balance: { Args: never; Returns: number }
       redeem_reward: { Args: { reward_id: string }; Returns: Json }
+      reorder_tasks: {
+        Args: {
+          p_before_id: string
+          p_expected_source_ids: string[]
+          p_expected_target_ids: string[]
+          p_target_category: Database["public"]["Enums"]["task_category"]
+          p_task_id: string
+        }
+        Returns: boolean
+      }
       start_task: {
         Args: { task_id: string }
+        Returns: {
+          category: Database["public"]["Enums"]["task_category"]
+          completed_at: string | null
+          created_at: string
+          deleted_at: string | null
+          due_date: string | null
+          id: string
+          reminder_time: string | null
+          reward_points: number
+          scheduled_date: string | null
+          sort_order: number
+          status: Database["public"]["Enums"]["task_status"]
+          title: string
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "tasks"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
+      update_task: {
+        Args: {
+          p_category: Database["public"]["Enums"]["task_category"]
+          p_due_date: string
+          p_id: string
+          p_reminder_time: string
+          p_reward_points: number
+          p_scheduled_date: string
+          p_title: string
+        }
         Returns: {
           category: Database["public"]["Enums"]["task_category"]
           completed_at: string | null

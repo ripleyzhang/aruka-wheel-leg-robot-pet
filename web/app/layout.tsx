@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import localFont from "next/font/local";
 import "./globals.css";
 import { AppShell } from "@/components/layout/app-shell";
-import { MockAppProvider } from "@/context/mock-app";
+import { QueryProvider } from "@/components/providers/query-provider";
 
 const geistSans = localFont({
   src: "./fonts/geist-latin.woff2",
@@ -25,7 +25,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full"><MockAppProvider><AppShell>{children}</AppShell></MockAppProvider></body>
+      <body className="min-h-full"><QueryProvider><AppShell>{children}</AppShell></QueryProvider></body>
     </html>
   );
 }

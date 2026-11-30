@@ -12,7 +12,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <nav aria-label="Main navigation" className="order-3 flex w-full gap-1 sm:order-none sm:ml-8 sm:w-auto">
         {links.map(({ href, title, Icon }) => <Link key={href} href={href} aria-current={path === href ? "page" : undefined} className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium ${path === href ? "bg-[#f0ebf2] text-[#725878]" : "text-muted-foreground hover:bg-muted"}`}><Icon size={16}/>{title}</Link>)}
       </nav>
-      <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground"><span className="rounded-full border px-2 py-1 font-medium">Classroom Demo · simulated data</span><span className="hidden items-center gap-1 sm:inline-flex"><span className="size-2 rounded-full bg-amber-400"/>Robot status simulated</span></div>
+      <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground"><span className="rounded-full border px-2 py-1 font-medium">Classroom Demo · tasks connected</span><span className="hidden items-center gap-1 sm:inline-flex"><span className="size-2 rounded-full bg-amber-400"/>Robot status simulated</span></div>
     </div></header>
     <main className="mx-auto max-w-7xl px-4 py-8 sm:px-8 sm:py-10">{children}</main>
   </div>;
