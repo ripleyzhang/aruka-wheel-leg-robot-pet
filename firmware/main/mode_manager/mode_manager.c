@@ -1,0 +1,292 @@
+#include "mode_manager.h"
+
+#include "esp_log.h"
+#include "system/diagnostics.h"
+#include "expression/expression.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "audio/audio_player.h"
+#include "network/network.h"
+#include "esp_heap_caps.h"
+#include "voice/voice.h"
+#include "behavior/behavior.h"
+
+static const char *TAG = "ARUKA_MODE";
+static QueueHandle_t s_events;
+static volatile aruka_mode_state_t s_state = ARUKA_MODE_BOOT;
+static bool s_audio_initialized;
+static TickType_t s_mode_started;
+static uint32_t s_audio_token;
+static bool s_reminder_pending;
+static TickType_t s_idle_notice_until;
+static bool s_resume_voice_after_audio;
+static void process_event(aruka_mode_event_t event);
+
+static const char *state_name(aruka_mode_state_t state) {
+  static const char *names[] = {"BOOT", "IDLE", "ACTIVATING", "VOICE_ACTIVE",
+                                "AUDIO_ONLY", "VISION_ACTIVE", "RELEASING"};
+  return state <= ARUKA_MODE_RELEASING ? names[state] : "UNKNOWN";
+}
+
+static void set_state(aruka_mode_state_t state) {
+  s_state = state;
+  ESP_LOGI(TAG, "State=%s", state_name(state));
+  static const aruka_expression_ui_state_t ui_states[] = {
+      ARUKA_UI_BOOT, ARUKA_UI_IDLE, ARUKA_UI_ACTIVATING,
+      ARUKA_UI_VOICE_ACTIVE, ARUKA_UI_AUDIO_ONLY,
+      ARUKA_UI_VISION_ACTIVE, ARUKA_UI_RELEASING};
+  (void)aruka_expression_set_mode_ui(ui_states[state]);
+  aruka_log_memory("mode state transition");
+}
+
+static bool is_active(aruka_mode_state_t state) {
+  return state == ARUKA_MODE_VOICE_ACTIVE || state == ARUKA_MODE_AUDIO_ONLY ||
+         state == ARUKA_MODE_VISION_ACTIVE;
+}
+
+static esp_err_t ensure_audio(void) {
+  if (s_audio_initialized) return ESP_OK;
+  esp_err_t err = aruka_audio_player_init();
+  if (err == ESP_OK) {
+    s_audio_initialized = true;
+    return ESP_OK;
+  }
+  ESP_LOGE(TAG, "Audio player initialization failed: %s", esp_err_to_name(err));
+  return err;
+}
+
+static esp_err_t release_resources(void) {
+  set_state(ARUKA_MODE_RELEASING);
+  esp_err_t err = aruka_voice_stop();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Voice cleanup incomplete (%s); holding RELEASING to prevent overlap",
+             esp_err_to_name(err));
+    return err;
+  }
+  if (s_audio_initialized) {
+    if (aruka_audio_is_busy()) {
+      (void)aruka_audio_cancel();
+      ESP_LOGI(TAG, "Waiting for audio cancellation before releasing mode");
+      return ESP_ERR_INVALID_STATE;
+    }
+    err = aruka_audio_player_deinit();
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "Audio cleanup incomplete (%s); holding RELEASING",
+               esp_err_to_name(err));
+      return err;
+    }
+    s_audio_initialized = false;
+  }
+  (void)aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_DEFAULT);
+  set_state(ARUKA_MODE_IDLE);
+  return ESP_OK;
+}
+
+static esp_err_t activate_voice(void) {
+  set_state(ARUKA_MODE_ACTIVATING);
+  if (aruka_network_get_state() != ARUKA_NET_CONNECTED) {
+    ESP_LOGW(TAG, "Voice activation rejected: Wi-Fi is not connected");
+    set_state(ARUKA_MODE_IDLE);
+    (void)aruka_expression_show_idle_message("Wi-Fi required");
+    s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(2200);
+    return ESP_ERR_INVALID_STATE;
+  }
+  esp_err_t err = aruka_voice_memory_admission();
+  if (err == ESP_OK) err = ensure_audio();
+  if (err == ESP_OK) err = aruka_voice_init();
+  if (err == ESP_OK && aruka_network_get_state() != ARUKA_NET_CONNECTED)
+    err = ESP_ERR_INVALID_STATE;
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Voice activation failed: %s", esp_err_to_name(err));
+    (void)aruka_voice_stop();
+    (void)release_resources();
+    (void)aruka_expression_show_idle_message("Voice unavailable");
+    s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(2200);
+    return err;
+  }
+  s_mode_started = xTaskGetTickCount();
+  set_state(ARUKA_MODE_VOICE_ACTIVE);
+  return ESP_OK;
+}
+
+static void play_reminder(void) {
+  if (s_state == ARUKA_MODE_VOICE_ACTIVE) {
+    // Keep AFE/MultiNet loaded. The shared player busy flag makes the detector
+    // discard recognition frames until the WAV and drain guard finish.
+    s_resume_voice_after_audio = true;
+    set_state(ARUKA_MODE_AUDIO_ONLY);
+    if (++s_audio_token == 0) ++s_audio_token;
+    esp_err_t err = aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "Voice reminder playback could not start: %s", esp_err_to_name(err));
+      s_resume_voice_after_audio = false;
+      set_state(ARUKA_MODE_VOICE_ACTIVE);
+    }
+    return;
+  }
+  if (is_active(s_state) && release_resources() != ESP_OK) {
+    s_reminder_pending = true;
+    return;
+  }
+  if (s_state != ARUKA_MODE_IDLE) return;
+  set_state(ARUKA_MODE_ACTIVATING);
+  if (ensure_audio() != ESP_OK) {
+    process_event(ARUKA_MODE_EVENT_AUDIO_FAILED);
+    return;
+  }
+  aruka_log_memory("before audio reminder");
+  (void)aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
+  set_state(ARUKA_MODE_AUDIO_ONLY);
+  s_mode_started = xTaskGetTickCount();
+  if (++s_audio_token == 0) ++s_audio_token;
+  esp_err_t err = aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Reminder audio could not start: %s", esp_err_to_name(err));
+    process_event(ARUKA_MODE_EVENT_AUDIO_FAILED);
+  }
+}
+
+static void play_audio_test(void) {
+  if (s_state != ARUKA_MODE_IDLE) {
+    if (s_state == ARUKA_MODE_AUDIO_ONLY) (void)aruka_audio_cancel();
+    else ESP_LOGW(TAG, "Audio Test ignored while state=%s", state_name(s_state));
+    return;
+  }
+  set_state(ARUKA_MODE_ACTIVATING);
+  aruka_log_memory("before Audio Test activation");
+  esp_err_t err = ensure_audio();
+  if (err == ESP_OK)
+    err = aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
+  if (err == ESP_OK) {
+    set_state(ARUKA_MODE_AUDIO_ONLY);
+    s_mode_started = xTaskGetTickCount();
+    if (++s_audio_token == 0) ++s_audio_token;
+    err = aruka_audio_play_mode(ARUKA_CLIP_ASK, s_audio_token);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Audio Test activation/playback failed: %s", esp_err_to_name(err));
+    process_event(ARUKA_MODE_EVENT_AUDIO_FAILED);
+    return;
+  }
+  aruka_log_memory("Audio Test playback started");
+}
+
+static void run_bounded_explore(void) {
+  // Vision processing is not part of the installed firmware. Keep FSM IDLE and
+  // report that fact instead of pretending to activate a bounded vision mode.
+  ESP_LOGW(TAG, "Explore is unavailable: no vision processor is installed");
+  (void)aruka_expression_show_idle_message("Explore unavailable");
+  s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(1800);
+}
+
+static void process_event(aruka_mode_event_t event) {
+  if (event == ARUKA_MODE_EVENT_AUDIO_COMPLETE ||
+      event == ARUKA_MODE_EVENT_AUDIO_CANCELLED ||
+      event == ARUKA_MODE_EVENT_AUDIO_FAILED) {
+    if (s_state != ARUKA_MODE_AUDIO_ONLY &&
+        !(event == ARUKA_MODE_EVENT_AUDIO_FAILED && s_state == ARUKA_MODE_ACTIVATING)) return;
+    ESP_LOGI(TAG, "Audio lifecycle event=%d", event);
+    if (s_resume_voice_after_audio) {
+      s_resume_voice_after_audio = false;
+      if (aruka_network_get_state() == ARUKA_NET_CONNECTED && aruka_voice_is_running()) {
+        (void)aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
+        set_state(ARUKA_MODE_VOICE_ACTIVE);
+      } else {
+        (void)release_resources();
+      }
+    } else {
+      (void)release_resources();
+    }
+    return;
+  }
+  if (event == ARUKA_MODE_EVENT_TOUCH_AUDIO_TEST) {
+    play_audio_test();
+    return;
+  }
+  if (event == ARUKA_MODE_EVENT_REMINDER) {
+    play_reminder();
+    return;
+  }
+  if (event == ARUKA_MODE_EVENT_STOP || event == ARUKA_MODE_EVENT_VISION_COMPLETE) {
+    if (s_state == ARUKA_MODE_AUDIO_ONLY) (void)aruka_audio_cancel();
+    else if (is_active(s_state)) (void)release_resources();
+    return;
+  }
+  if (s_state != ARUKA_MODE_IDLE) {
+    ESP_LOGW(TAG, "Ignoring mode event=%d while state=%s", event, state_name(s_state));
+    return;
+  }
+  if (event == ARUKA_MODE_EVENT_TOUCH_VOICE) (void)activate_voice();
+  else if (event == ARUKA_MODE_EVENT_TOUCH_EXPLORE) run_bounded_explore();
+}
+
+static void manager_task(void *arg) {
+  (void)arg;
+  aruka_mode_event_t event;
+  set_state(ARUKA_MODE_BOOT);
+  esp_err_t behavior_err = aruka_behavior_init();
+  if (behavior_err != ESP_OK)
+    ESP_LOGE(TAG, "Behavior event service unavailable: %s", esp_err_to_name(behavior_err));
+  set_state(ARUKA_MODE_IDLE);
+  while (true) {
+    if (xQueueReceive(s_events, &event, pdMS_TO_TICKS(100)) == pdTRUE) process_event(event);
+    aruka_audio_result_t audio_result;
+    if (s_state == ARUKA_MODE_AUDIO_ONLY && aruka_audio_take_mode_result(&audio_result) &&
+        audio_result.token == s_audio_token) {
+      ESP_LOGI(TAG, "Audio token=%lu status=%s cancelled=%s",
+               (unsigned long)audio_result.token, esp_err_to_name(audio_result.status),
+               audio_result.cancelled ? "yes" : "no");
+      event = audio_result.cancelled ? ARUKA_MODE_EVENT_AUDIO_CANCELLED
+            : audio_result.status == ESP_OK ? ARUKA_MODE_EVENT_AUDIO_COMPLETE
+                                            : ARUKA_MODE_EVENT_AUDIO_FAILED;
+      process_event(event);
+    }
+    if (s_state == ARUKA_MODE_VOICE_ACTIVE && !aruka_voice_is_running()) {
+      ESP_LOGI(TAG, "Voice session ended after inactivity or recognition exit");
+      (void)release_resources();
+    } else if (s_state == ARUKA_MODE_VISION_ACTIVE &&
+               xTaskGetTickCount() - s_mode_started >= pdMS_TO_TICKS(1500)) {
+      (void)release_resources();
+    } else if (s_state == ARUKA_MODE_RELEASING) {
+      (void)release_resources();
+    }
+    if ((s_state == ARUKA_MODE_VOICE_ACTIVE || s_resume_voice_after_audio) &&
+        aruka_network_get_state() != ARUKA_NET_CONNECTED) {
+      ESP_LOGW(TAG, "Wi-Fi lost during Voice Mode; releasing recognition resources");
+      s_resume_voice_after_audio = false;
+      if (s_state == ARUKA_MODE_AUDIO_ONLY) (void)aruka_audio_cancel();
+      (void)release_resources();
+    }
+    if (s_state == ARUKA_MODE_IDLE && s_reminder_pending) {
+      s_reminder_pending = false;
+      play_reminder();
+    }
+    if (s_state == ARUKA_MODE_IDLE && s_idle_notice_until &&
+        (int32_t)(xTaskGetTickCount() - s_idle_notice_until) >= 0) {
+      s_idle_notice_until = 0;
+      (void)aruka_expression_set_mode_ui(ARUKA_UI_IDLE);
+    }
+  }
+}
+
+esp_err_t aruka_mode_manager_start(void) {
+  if (s_events) return ESP_ERR_INVALID_STATE;
+  s_events = xQueueCreate(8, sizeof(aruka_mode_event_t));
+  if (!s_events) return ESP_ERR_NO_MEM;
+  if (xTaskCreate(manager_task, "aruka_mode", 4096, NULL, 5, NULL) != pdPASS) {
+    vQueueDelete(s_events);
+    s_events = NULL;
+    return ESP_ERR_NO_MEM;
+  }
+  return ESP_OK;
+}
+
+esp_err_t aruka_mode_manager_post(aruka_mode_event_t event) {
+  if (!s_events) return ESP_ERR_INVALID_STATE;
+  if (event < ARUKA_MODE_EVENT_TOUCH_VOICE || event > ARUKA_MODE_EVENT_AUDIO_FAILED)
+    return ESP_ERR_INVALID_ARG;
+  return xQueueSend(s_events, &event, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+aruka_mode_state_t aruka_mode_manager_state(void) { return s_state; }

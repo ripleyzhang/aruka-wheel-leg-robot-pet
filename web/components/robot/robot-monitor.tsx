@@ -10,7 +10,7 @@ import type { LogLevel,RobotEvent,RobotTelemetry } from "@/types/domain";
 
 type Status={configured:boolean;connectivity:"not_configured"|"online"|"stale"|"offline";device:{id:string;name:string;last_seen_at:string|null}|null;last_telemetry_at:string|null};
 type Metric=keyof Pick<RobotTelemetry,"temperature_c"|"humidity_percent"|"distance_mm">;
-const metrics={temperature_c:{name:"Temperature",unit:"°C",source:"BME688",Icon:Thermometer,color:"#a77e72"},humidity_percent:{name:"Humidity",unit:"% RH",source:"BME688",Icon:Droplets,color:"#899bc2"},distance_mm:{name:"ToF Distance",unit:"mm",source:"VL53L1X",Icon:Ruler,color:"#89aa97"}} as const;
+const metrics={temperature_c:{name:"Temperature",unit:"°C",source:"DHT11",Icon:Thermometer,color:"#a77e72"},humidity_percent:{name:"Humidity",unit:"% RH",source:"DHT11",Icon:Droplets,color:"#899bc2"},distance_mm:{name:"ToF Distance",unit:"mm",source:"VL53L1X",Icon:Ruler,color:"#89aa97"}} as const;
 const modules=["system","network","behavior","expression","voice","sensor","task","reward"];
 const visible=()=>typeof document!=="undefined"&&document.visibilityState==="visible";
 export function RobotMonitor(){

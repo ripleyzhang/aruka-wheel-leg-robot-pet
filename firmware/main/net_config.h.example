@@ -1,0 +1,7 @@
+#pragma once
+
+/* Copy to net_config.h. This file is ignored by Git; do not commit credentials. */
+#define ARUKA_WIFI_SSID "WeepingAnglesOnline"
+#define ARUKA_WIFI_PASSWORD "LonelyAssassinDnBlink"
+#define ARUKA_API_BASE_URL "https://aruka-wheel-leg-robot-pet.vercel.app"
+#define ARUKA_DEVICE_TOKEN "aru_one-time-provisioned-device-token"

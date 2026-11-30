@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -16,6 +17,7 @@ typedef enum {
   ARUKA_EVENT_CMD_SLEEP,    // Legacy
   ARUKA_EVENT_CMD_WAKE_UP,  // Legacy
   ARUKA_EVENT_COMMAND_TIMEOUT,
+  ARUKA_EVENT_VOICE_SESSION_END,
 
   // New Wish Cycle events
   ARUKA_EVENT_CYCLE_START,
@@ -69,3 +71,5 @@ esp_err_t aruka_behavior_post_task_confirmed(uint8_t task_id);
 // Voice publishes a monotonically numbered wake session and at most one intent.
 // A stale session cannot complete a newly armed task.
 esp_err_t aruka_behavior_post_voice_event(aruka_event_type_t type, uint32_t interaction_id);
+bool aruka_behavior_voice_event_pending(void);
+esp_err_t aruka_behavior_end_voice_session(uint32_t interaction_id);

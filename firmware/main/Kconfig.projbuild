@@ -1,0 +1,29 @@
+menu "Aruka VOC-04"
+    config ARUKA_VOC04_LOCAL_SIMULATION
+        bool "Start the offline three-request simulation at startup"
+        default y
+        help
+            Accept user completion requests against local slots, without proof
+            of real task completion. Volatile demo only. Disable for INT-03.
+    config ARUKA_VOC04_COMPLETION_COOLDOWN_MS
+        int "Cooldown after presenting each local Request (milliseconds)"
+        range 500 10000
+        default 1500
+endmenu
+
+menu "Aruka environmental telemetry"
+    config ARUKA_DHT11_GPIO
+        int "DHT11 data GPIO (-1 disables sensor reads)"
+        range -1 48
+        default 21
+        help
+            ESP32-S3-BOX-3-DOCK default: J2 GPIO21 (BSP PMOD1 IO5).
+            GPIO38 and GPIO39 are supported alternatives on the same dock
+            when their pins are free and external JTAG is not in use.
+            Other values are treated as unavailable. Use a 3.3 V pull-up.
+
+    config ARUKA_TELEMETRY_INTERVAL_SECONDS
+        int "Telemetry interval in seconds"
+        range 10 86400
+        default 3600
+endmenu

@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #include "bsp/esp-box-3.h"
+#include "system/diagnostics.h"
+#include "mode_manager/mode_manager.h"
 #include "esp_log.h"
 #include "lvgl.h"
 
@@ -17,6 +19,12 @@ static lv_obj_t * s_left_eye = NULL;
 static lv_obj_t * s_right_eye = NULL;
 static lv_obj_t * s_mouth = NULL;
 static lv_obj_t * s_label = NULL;
+static lv_obj_t *s_mode_bar;
+static lv_obj_t *s_mode_status;
+static lv_obj_t *s_voice_button;
+static lv_obj_t *s_explore_button;
+static lv_obj_t *s_exit_button;
+static lv_obj_t *s_stop_button;
 
 // Current visual configuration.
 static aruka_face_persona_t s_persona = ARUKA_FACE_PERSONA_ALLUKA;
@@ -26,6 +34,85 @@ static aruka_face_expression_t s_mode = ARUKA_FACE_DEFAULT;
 // retry cannot initialize the LCD/LVGL driver twice.
 static lv_display_t * s_display = NULL;
 static bool s_initialized = false;
+
+static void face_gesture_cb(lv_event_t *event) {
+  lv_indev_t *indev = lv_event_get_indev(event);
+  if (!indev) return;
+
+  lv_dir_t direction = lv_indev_get_gesture_dir(indev);
+  if (direction != LV_DIR_LEFT && direction != LV_DIR_RIGHT) return;
+  lv_indev_wait_release(indev);
+  aruka_mode_event_t mode_event = direction == LV_DIR_RIGHT
+      ? ARUKA_MODE_EVENT_TOUCH_AUDIO_TEST : ARUKA_MODE_EVENT_TOUCH_EXPLORE;
+  esp_err_t err = aruka_mode_manager_post(mode_event);
+  if (err != ESP_OK) ESP_LOGW(TAG, "Could not queue face gesture: %s", esp_err_to_name(err));
+}
+
+static void mode_button_cb(lv_event_t *event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+  aruka_mode_event_t mode_event = (aruka_mode_event_t)(uintptr_t)lv_event_get_user_data(event);
+  esp_err_t err = aruka_mode_manager_post(mode_event);
+  if (err != ESP_OK) ESP_LOGW(TAG, "Mode button event rejected: %s", esp_err_to_name(err));
+}
+
+static lv_obj_t *make_mode_button(lv_obj_t *parent, const char *text,
+                                  int x, aruka_mode_event_t event) {
+  lv_obj_t *button = lv_button_create(parent);
+  lv_obj_set_size(button, 132, 48);
+  lv_obj_align(button, LV_ALIGN_BOTTOM_MID, x, -8);
+  lv_obj_set_style_radius(button, 12, 0);
+  lv_obj_set_style_bg_color(button, lv_color_hex(0x7966A1), LV_STATE_DEFAULT);
+  lv_obj_set_style_bg_color(button, lv_color_hex(0x574477), LV_STATE_PRESSED);
+  lv_obj_set_style_text_color(button, lv_color_white(), LV_STATE_DEFAULT);
+  lv_obj_add_event_cb(button, mode_button_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)event);
+  lv_obj_t *label = lv_label_create(button);
+  lv_label_set_text(label, text);
+  lv_obj_center(label);
+  return button;
+}
+
+static void set_hidden(lv_obj_t *obj, bool hidden) {
+  if (!obj) return;
+  lv_obj_set_hidden(obj, hidden);
+}
+
+static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *notice) {
+  if (!s_initialized || !s_mode_bar) return ESP_ERR_INVALID_STATE;
+  if (!bsp_display_lock(1000)) return ESP_ERR_TIMEOUT;
+  bool idle = state == ARUKA_UI_IDLE;
+  bool voice = state == ARUKA_UI_VOICE_ACTIVE;
+  bool vision = state == ARUKA_UI_VISION_ACTIVE;
+  set_hidden(s_voice_button, !idle);
+  set_hidden(s_explore_button, !idle);
+  set_hidden(s_exit_button, !voice);
+  set_hidden(s_stop_button, !vision);
+  const char *status = notice;
+  if (!status) {
+    switch (state) {
+      case ARUKA_UI_BOOT: status = "Starting..."; break;
+      case ARUKA_UI_ACTIVATING: status = "Loading..."; break;
+      case ARUKA_UI_VOICE_ACTIVE: status = "Listening"; break;
+      case ARUKA_UI_AUDIO_ONLY: status = "Playing reminder..."; break;
+      case ARUKA_UI_VISION_ACTIVE: status = "Exploring..."; break;
+      case ARUKA_UI_RELEASING: status = "Stopping..."; break;
+      case ARUKA_UI_IDLE: status = ""; break;
+    }
+  }
+  lv_label_set_text(s_mode_status, status);
+  set_hidden(s_mode_status, status[0] == '\0');
+  bsp_display_unlock();
+  return ESP_OK;
+}
+
+esp_err_t aruka_expression_set_mode_ui(aruka_expression_ui_state_t state) {
+  if (state < ARUKA_UI_BOOT || state > ARUKA_UI_RELEASING) return ESP_ERR_INVALID_ARG;
+  return update_mode_ui(state, NULL);
+}
+
+esp_err_t aruka_expression_show_idle_message(const char *message) {
+  if (!message) return ESP_ERR_INVALID_ARG;
+  return update_mode_ui(ARUKA_UI_IDLE, message);
+}
 
 static void setup_object(lv_obj_t * obj) {
   lv_obj_set_style_border_width(obj, 0, 0);
@@ -201,11 +288,20 @@ esp_err_t aruka_expression_init(void) {
   }
 
   ESP_LOGI(TAG, "Initializing LVGL display...");
+  aruka_log_memory("before display init");
 
-  // Preserve the project's existing BSP configuration and rotation defaults.
+  // This SPI-attached ILI9341 needs DMA-capable RGB565 draw buffers. Keep one
+  // 10-line internal DMA buffer to fit the available contiguous internal heap.
   if (s_display == NULL) {
-    s_display = bsp_display_start();
+    bsp_display_cfg_t display_cfg = {
+        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
+        .buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
+        .double_buffer = false,
+        .flags = {.buff_dma = true, .buff_spiram = false},
+    };
+    s_display = bsp_display_start_with_config(&display_cfg);
   }
+  aruka_log_memory("after display init");
 
   if (s_display == NULL) {
     ESP_LOGE(TAG, "Display initialization failed");
@@ -217,11 +313,14 @@ esp_err_t aruka_expression_init(void) {
   }
 
   lv_obj_t * screen = lv_screen_active();
+  aruka_log_memory("before mode UI objects");
 
   // Full-screen face container.
   s_face = lv_obj_create(screen);
 
   setup_object(s_face);
+  lv_obj_set_gesture_bubble(s_face, false);
+  lv_obj_add_event_cb(s_face, face_gesture_cb, LV_EVENT_GESTURE, NULL);
 
   lv_obj_set_size(s_face,
                   lv_display_get_horizontal_resolution(s_display),
@@ -235,9 +334,8 @@ esp_err_t aruka_expression_init(void) {
   s_features = lv_obj_create(s_face);
   setup_object(s_features);
 
-  lv_obj_set_size(s_features, lv_pct(100), lv_pct(100));
-
-  lv_obj_center(s_features);
+  lv_obj_set_size(s_features, lv_pct(100), lv_pct(68));
+  lv_obj_align(s_features, LV_ALIGN_TOP_MID, 0, 0);
 
   lv_obj_set_style_bg_opa(s_features, LV_OPA_TRANSP, 0);
 
@@ -257,6 +355,24 @@ esp_err_t aruka_expression_init(void) {
 
   lv_obj_align(s_label, LV_ALIGN_TOP_MID, 0, 18);
 
+  // Persistent mode controls are siblings of the face container. Face redraws
+  // only touch s_features and therefore cannot hide or delete these controls.
+  s_mode_bar = lv_obj_create(screen);
+  setup_object(s_mode_bar);
+  lv_obj_set_size(s_mode_bar, lv_pct(100), 82);
+  lv_obj_align(s_mode_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_opa(s_mode_bar, LV_OPA_TRANSP, 0);
+  s_mode_status = lv_label_create(s_mode_bar);
+  lv_obj_align(s_mode_status, LV_ALIGN_TOP_MID, 0, 3);
+  lv_obj_set_style_text_color(s_mode_status, lv_color_hex(0x7966A1), 0);
+  s_voice_button = make_mode_button(s_mode_bar, "Voice", -70, ARUKA_MODE_EVENT_TOUCH_VOICE);
+  s_explore_button = make_mode_button(s_mode_bar, "Explore", 70, ARUKA_MODE_EVENT_TOUCH_EXPLORE);
+  s_exit_button = make_mode_button(s_mode_bar, "Exit", 0, ARUKA_MODE_EVENT_STOP);
+  s_stop_button = make_mode_button(s_mode_bar, "Stop", 0, ARUKA_MODE_EVENT_STOP);
+  set_hidden(s_exit_button, true);
+  set_hidden(s_stop_button, true);
+  set_hidden(s_mode_status, true);
+
   // First frame: Alluka.
   apply_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_DEFAULT);
 
@@ -265,6 +381,9 @@ esp_err_t aruka_expression_init(void) {
   s_initialized = true;
 
   bsp_display_unlock();
+  aruka_log_memory("after mode UI objects");
+
+  (void)aruka_expression_set_mode_ui(ARUKA_UI_BOOT);
 
   // Turn on LCD backlight.
   esp_err_t ret = bsp_display_backlight_on();

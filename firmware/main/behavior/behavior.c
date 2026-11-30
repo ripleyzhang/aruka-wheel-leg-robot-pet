@@ -6,7 +6,7 @@
 
 #include "esp_log.h"
 #include "sdkconfig.h"
-#include "voice/audio/audio_player.h"
+#include "audio/audio_player.h"
 #include "expression/expression.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -47,6 +47,8 @@ static uint32_t s_pending_audio;
 static dialogue_t s_dialogue;
 static dialogue_t s_deferred;
 static bool s_has_deferred;
+static volatile uint32_t s_voice_events_pending;
+static volatile uint32_t s_ended_voice_session;
 
 static const char * wish_state_name(aruka_wish_state_t state) {
   switch (state) {
@@ -278,10 +280,31 @@ esp_err_t aruka_behavior_post_voice_event(aruka_event_type_t type, uint32_t inte
     case ARUKA_EVENT_REMIND_LATER_REQUESTED:
     case ARUKA_EVENT_REWARD_CLAIM_REQUESTED:
     case ARUKA_EVENT_PRAISE_RECEIVED:
-      return post_event((aruka_event_t){.type = type, .interaction_id = interaction_id});
+      __atomic_add_fetch(&s_voice_events_pending, 1, __ATOMIC_SEQ_CST);
+      esp_err_t err = post_event((aruka_event_t){.type = type, .interaction_id = interaction_id});
+      if (err != ESP_OK) __atomic_sub_fetch(&s_voice_events_pending, 1, __ATOMIC_SEQ_CST);
+      return err;
     default:
       return ESP_ERR_INVALID_ARG;
   }
+}
+
+bool aruka_behavior_voice_event_pending(void) {
+  return __atomic_load_n(&s_voice_events_pending, __ATOMIC_SEQ_CST) != 0;
+}
+
+esp_err_t aruka_behavior_end_voice_session(uint32_t interaction_id) {
+  if (!interaction_id || !s_event_queue) return ESP_ERR_INVALID_ARG;
+  uint32_t ended = __atomic_load_n(&s_ended_voice_session, __ATOMIC_SEQ_CST);
+  while ((int32_t)(interaction_id - ended) > 0 &&
+         !__atomic_compare_exchange_n(&s_ended_voice_session, &ended, interaction_id,
+                                      false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+  __atomic_add_fetch(&s_voice_events_pending, 1, __ATOMIC_SEQ_CST);
+  aruka_event_t event = {.type = ARUKA_EVENT_VOICE_SESSION_END,
+                         .interaction_id = interaction_id};
+  if (xQueueSendToFront(s_event_queue, &event, pdMS_TO_TICKS(1000)) == pdTRUE) return ESP_OK;
+  __atomic_sub_fetch(&s_voice_events_pending, 1, __ATOMIC_SEQ_CST);
+  return ESP_ERR_TIMEOUT;
 }
 
 static void handle_task_confirmed(uint8_t task_id) {
@@ -337,6 +360,13 @@ static void handle_event(aruka_event_t event) {
       event.type == ARUKA_EVENT_REMIND_LATER_REQUESTED ||
       event.type == ARUKA_EVENT_REWARD_CLAIM_REQUESTED ||
       (event.type == ARUKA_EVENT_PRAISE_RECEIVED && event.interaction_id);
+  if (event.interaction_id && event.type != ARUKA_EVENT_VOICE_SESSION_END &&
+      (int32_t)(event.interaction_id -
+                __atomic_load_n(&s_ended_voice_session, __ATOMIC_SEQ_CST)) <= 0) {
+    ESP_LOGW(TAG, "Ignoring event from ended voice session=%lu",
+             (unsigned long)event.interaction_id);
+    return;
+  }
   if (voice_intent) {
     if (s_interaction != ARUKA_INTERACTION_LISTENING ||
         event.interaction_id != s_session_id) {
@@ -352,6 +382,15 @@ static void handle_event(aruka_event_t event) {
     }
   }
   switch (event.type) {
+    case ARUKA_EVENT_VOICE_SESSION_END:
+      if ((int32_t)(event.interaction_id - s_session_id) >= 0) {
+        s_session_id = event.interaction_id;
+        s_interaction = ARUKA_INTERACTION_WAITING_FOR_WAKE;
+        s_session_request = 0;
+        refresh_face();
+      }
+      break;
+
     case ARUKA_EVENT_CYCLE_START:
 
       if (s_wish_state != ARUKA_WISH_NONE) {
@@ -534,6 +573,8 @@ static void behavior_task(void * arg) {
       // Consume a finished prompt before considering a fresh queued wake.
       poll_audio();
       handle_event(event);
+      if (event.interaction_id)
+        __atomic_sub_fetch(&s_voice_events_pending, 1, __ATOMIC_SEQ_CST);
     }
     poll_audio();
   }
