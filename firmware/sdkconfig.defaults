@@ -8,3 +8,6 @@ CONFIG_SR_MN_EN_MULTINET6_QUANT=y
 # Phase 6D telemetry defaults for ESP32-S3-BOX-3-DOCK.
 CONFIG_ARUKA_DHT11_GPIO=21
 CONFIG_ARUKA_TELEMETRY_INTERVAL_SECONDS=3600
+
+# TLS record buffers must not compete with Voice for internal contiguous memory.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

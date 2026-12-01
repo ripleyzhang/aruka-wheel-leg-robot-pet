@@ -1,14 +1,12 @@
 #include "voice.h"
-#include "audio/audio_player.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
+#include "audio/audio_player.h"
 #include "behavior.h"
-#include "network/voice_api.h"
-#include "mode_manager/mode_manager.h"
 #include "bsp/esp-box-3.h"
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
@@ -20,13 +18,20 @@
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mode_manager/mode_manager.h"
 #include "model_path.h"
+#include "network/voice_api.h"
 #include "system/diagnostics.h"
 
 #define SAMPLE_RATE 16000
+#define LISTEN_MS 20000
+#define SPEECH_GRACE_MS 1000
+#define RECENT_SPEECH_MS 800
+#define PRIME_TIMEOUT_MS 1200
 
 static const char * TAG = "ARUKA_VOICE";
 
@@ -34,76 +39,110 @@ static esp_codec_dev_handle_t s_mic = NULL;
 static const esp_afe_sr_iface_t * s_afe = NULL;
 static esp_afe_sr_data_t * s_afe_data = NULL;
 static srmodel_list_t * s_models = NULL;
-static const esp_mn_iface_t *s_mn;
-static model_iface_data_t *s_mn_data;
+static const esp_mn_iface_t * s_mn;
+static model_iface_data_t * s_mn_data;
 static EventGroupHandle_t s_ready;
+static SemaphoreHandle_t s_feed_lock;
+static unsigned s_priming_frames;  // guarded by s_feed_lock
 static TaskHandle_t s_feed_task;
 static TaskHandle_t s_detect_task;
 static bool s_feed_caps;
 static bool s_detect_caps;
-static volatile bool s_stop_requested;
-static volatile bool s_running;
+static atomic_bool s_stop_requested;
+static atomic_bool s_running;
 static bool s_mic_opened;
 static bool s_commands_allocated;
-static uint32_t s_session_serial;
-static uint32_t s_active_session;
+static uint32_t s_round_serial;
+static uint32_t s_active_round;
 #define FEED_READY BIT0
 #define DETECT_READY BIT1
 #define START_FAILED BIT2
 #define FEED_STOPPED BIT3
 #define DETECT_STOPPED BIT4
+#define AFE_CAPTURE BIT5
+#define AFE_PRIMED BIT6
 #define VOICE_MIN_INTERNAL_FREE (32 * 1024)
 #define VOICE_MIN_INTERNAL_BLOCK (12 * 1024)
 #define VOICE_MIN_PSRAM_FREE (1024 * 1024)
 #define VOICE_MIN_PSRAM_BLOCK (256 * 1024)
 
-static const char *const s_commands[] = {
-    "COMPLETE TASK", "NEXT TASK", "NOT NOW", "GRANT WISH", "THANKS"
+// The array index + 1 is the MultiNet command ID.
+static const struct {
+  const char * phrase;
+  aruka_event_type_t event;
+} s_commands[] = {
+    {"COMPLETE TASK", ARUKA_EVENT_TASK_COMPLETION_REQUESTED},
+    {"NEXT TASK", ARUKA_EVENT_NEXT_TASK_REQUESTED},
+    {"NOT NOW", ARUKA_EVENT_REMIND_LATER_REQUESTED},
+    {"GRANT WISH", ARUKA_EVENT_REWARD_CLAIM_REQUESTED},
+    {"THANKS", ARUKA_EVENT_PRAISE_RECEIVED},
 };
+
+#define COMMAND_COUNT ((int)(sizeof(s_commands) / sizeof(s_commands[0])))
 
 esp_err_t aruka_voice_memory_admission(void) {
   aruka_log_memory("voice admission check");
   size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  size_t internal_largest =
+      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (internal_free < VOICE_MIN_INTERNAL_FREE || internal_largest < VOICE_MIN_INTERNAL_BLOCK ||
-      psram_free < VOICE_MIN_PSRAM_FREE || psram_largest < VOICE_MIN_PSRAM_BLOCK) {
-    ESP_LOGW(TAG, "Voice admission denied: internal=%u/%u PSRAM=%u/%u",
-             (unsigned)internal_free, (unsigned)internal_largest,
-             (unsigned)psram_free, (unsigned)psram_largest);
+  size_t psram_largest =
+      heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (internal_free < VOICE_MIN_INTERNAL_FREE ||
+      internal_largest < VOICE_MIN_INTERNAL_BLOCK || psram_free < VOICE_MIN_PSRAM_FREE ||
+      psram_largest < VOICE_MIN_PSRAM_BLOCK) {
+    ESP_LOGW(TAG,
+             "Voice admission denied: internal=%u/%u PSRAM=%u/%u",
+             (unsigned)internal_free,
+             (unsigned)internal_largest,
+             (unsigned)psram_free,
+             (unsigned)psram_largest);
     return ESP_ERR_NO_MEM;
   }
   return ESP_OK;
 }
 
-static BaseType_t create_voice_task(TaskFunction_t entry, const char *name,
-                                    uint32_t stack_bytes, UBaseType_t priority,
-                                    BaseType_t core, TaskHandle_t *task_handle, bool *uses_caps) {
+static BaseType_t create_voice_task(TaskFunction_t entry,
+                                    const char * name,
+                                    uint32_t stack_bytes,
+                                    UBaseType_t priority,
+                                    BaseType_t core,
+                                    TaskHandle_t * task_handle,
+                                    bool * uses_caps) {
   *uses_caps = false;
 #if CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
-  BaseType_t result = xTaskCreatePinnedToCoreWithCaps(
-      entry, name, stack_bytes, NULL, priority, task_handle, core,
-      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  BaseType_t result =
+      xTaskCreatePinnedToCoreWithCaps(entry,
+                                      name,
+                                      stack_bytes,
+                                      NULL,
+                                      priority,
+                                      task_handle,
+                                      core,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (result == pdPASS) {
     *uses_caps = true;
     return result;
   }
   ESP_LOGW(TAG, "%s PSRAM stack allocation failed; trying internal RAM", name);
 #endif
-  return xTaskCreatePinnedToCore(entry, name, stack_bytes, NULL, priority, task_handle, core);
+  return xTaskCreatePinnedToCore(
+      entry, name, stack_bytes, NULL, priority, task_handle, core);
 }
 
 static void park_voice_worker(EventBits_t stopped) {
   xEventGroupSetBits(s_ready, stopped);
   // The owner deletes the parked worker with its matching allocation API.
-  for (;;) vTaskSuspend(NULL);
+  for (;;)
+    vTaskSuspend(NULL);
 }
 
-static void delete_voice_worker(TaskHandle_t *handle, bool uses_caps) {
-  if (!*handle) return;
+static void delete_voice_worker(TaskHandle_t * handle, bool uses_caps) {
+  if (!*handle)
+    return;
 #if CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
-  if (uses_caps) vTaskDeleteWithCaps(*handle);
+  if (uses_caps)
+    vTaskDeleteWithCaps(*handle);
   else
 #endif
     vTaskDelete(*handle);
@@ -112,24 +151,23 @@ static void delete_voice_worker(TaskHandle_t *handle, bool uses_caps) {
 
 // continuously capture microphone data.
 static void audio_feed_task(void * arg) {
+  (void)arg;
   const int chunk = s_afe->get_feed_chunksize(s_afe_data);
   const int channels = s_afe->get_feed_channel_num(s_afe_data);
 
-  if (chunk <= 0 || channels <= 0) {
+  if (chunk <= 0 || channels != 1) {
     ESP_LOGE(TAG, "Invalid AFE feed geometry: chunk=%d channels=%d", chunk, channels);
     park_voice_worker(START_FAILED | FEED_STOPPED);
     return;
   }
   const size_t bytes = (size_t)chunk * channels * sizeof(int16_t);
 
-  int16_t *buffer = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  bool buffer_psram = buffer != NULL;
-  if (!buffer) buffer = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  int16_t * buffer = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buffer)
+    buffer = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
   if (!buffer) {
     ESP_LOGE(TAG, "Cannot allocate feed buffer");
-    ESP_LOGI(TAG, "Audio feed task stack high-water=%u bytes",
-             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
     park_voice_worker(START_FAILED | FEED_STOPPED);
     return;
   }
@@ -141,21 +179,32 @@ static void audio_feed_task(void * arg) {
   while (!s_stop_requested) {
     int ret = esp_codec_dev_read(s_mic, buffer, bytes);
 
+    if (s_stop_requested)
+      break;
     if (ret != 0) {
       if (++read_errors >= 20) {
-        ESP_LOGE(TAG, "Microphone read failed repeatedly; stopping Voice session (%d)", ret);
+        ESP_LOGE(
+            TAG, "Microphone read failed repeatedly; stopping Voice session (%d)", ret);
         s_stop_requested = true;
         s_running = false;
         xEventGroupSetBits(s_ready, START_FAILED);
         break;
       }
-      ESP_LOGW(TAG, "Microphone read error %u/20: %d", read_errors, ret);
       vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
     read_errors = 0;
 
-    if (s_afe->feed(s_afe_data, buffer) < 0) {
+    if (xSemaphoreTake(s_feed_lock, pdMS_TO_TICKS(100)) != pdTRUE)
+      continue;
+    int fed = 0;
+    if (xEventGroupGetBits(s_ready) & AFE_CAPTURE) {
+      fed = s_afe->feed(s_afe_data, buffer);
+      if (fed >= 0 && s_priming_frames < 3 && ++s_priming_frames == 3)
+        xEventGroupSetBits(s_ready, AFE_PRIMED);
+    }  // Keep draining I2S during paused capture to discard stale samples.
+    xSemaphoreGive(s_feed_lock);
+    if (fed < 0) {
       ESP_LOGE(TAG, "AFE feed failed; stopping Voice session");
       s_stop_requested = true;
       s_running = false;
@@ -164,335 +213,336 @@ static void audio_feed_task(void * arg) {
     }
   }
   heap_caps_free(buffer);
-  ESP_LOGI(TAG, "Audio feed task stack high-water=%u bytes; feed buffer=%s",
-           (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
-           buffer_psram ? "PSRAM" : "internal");
   park_voice_worker(FEED_STOPPED);
 }
 
-static esp_err_t init_multinet(const esp_mn_iface_t ** out_mn,
-                               model_iface_data_t ** out_data) {
-  // Find the selected English MultiNet model.
-  char * mn_name = esp_srmodel_filter(s_models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
-
-  if (mn_name == NULL) {
-    ESP_LOGE(TAG, "English MultiNet model not found");
+static esp_err_t init_multinet(void) {
+  char * name = esp_srmodel_filter(s_models, ESP_MN_PREFIX, ESP_MN_ENGLISH);
+  if (!name || strcmp(name, "mn6_en") != 0) {
+    ESP_LOGE(TAG, "MultiNet6 English model not found");
     return ESP_ERR_NOT_FOUND;
   }
-  if (strcmp(mn_name, "mn6_en") != 0) {
-    ESP_LOGE(TAG, "Expected MultiNet6 English model mn6_en, found %s", mn_name);
-    return ESP_ERR_NOT_SUPPORTED;
-  }
-
-  ESP_LOGI(TAG, "MultiNet model: %s", mn_name);
-
-  const esp_mn_iface_t * mn = esp_mn_handle_from_name(mn_name);
-
-  if (mn == NULL) {
-    ESP_LOGE(TAG, "MultiNet interface unavailable");
+  s_mn = esp_mn_handle_from_name(name);
+  if (!s_mn)
     return ESP_FAIL;
-  }
-
-  // 6000 ms recognition timeout.
-  model_iface_data_t * data = mn->create(mn_name, 6000);
-
-  if (data == NULL) {
-    ESP_LOGE(TAG, "MultiNet model creation failed");
+  s_mn_data = s_mn->create(name, 6000);
+  if (!s_mn_data)
     return ESP_ERR_NO_MEM;
-  }
 
-  esp_err_t ret = esp_mn_commands_alloc(mn, data);
-  if (ret != ESP_OK) {
-    mn->destroy(data);
+  esp_err_t ret = esp_mn_commands_alloc(s_mn, s_mn_data);
+  if (ret != ESP_OK)
     return ret;
-  }
   s_commands_allocated = true;
   ret = esp_mn_commands_clear();
-  for (int i = 0; ret == ESP_OK && i < 5; ++i) {
-    ret = esp_mn_commands_add(i + 1, s_commands[i]);
-  }
-  if (ret != ESP_OK) goto command_failure;
+  for (int i = 0; ret == ESP_OK && i < COMMAND_COUNT; ++i)
+    ret = esp_mn_commands_add(i + 1, s_commands[i].phrase);
+  if (ret != ESP_OK)
+    return ret;
 
-  // The installed API returns an error-list pointer, not esp_err_t.
-  esp_mn_error_t *errors = esp_mn_commands_update();
+  esp_mn_error_t * errors = esp_mn_commands_update();
   if (errors) {
-    for (int i = 0; i < errors->num; ++i) {
+    for (int i = 0; i < errors->num; ++i)
       ESP_LOGE(TAG, "MultiNet rejected phrase: %s", errors->phrases[i]->string);
+    return ESP_ERR_NOT_SUPPORTED;
+  }
+  for (int i = 0; i < COMMAND_COUNT; ++i) {
+    esp_mn_phrase_t * phrase = esp_mn_commands_get_from_string(s_commands[i].phrase);
+    if (!phrase || phrase->command_id != i + 1) {
+      ESP_LOGE(TAG, "Command registration mismatch for ID=%d", i + 1);
+      return ESP_ERR_INVALID_STATE;
     }
-    ret = ESP_ERR_NOT_SUPPORTED;
-    goto command_failure;
+    ESP_LOGI(TAG, "Registered command %d: %s", i + 1, s_commands[i].phrase);
   }
-  for (int i = 0; i < 5; ++i) {
-    ESP_LOGI(TAG, "Registered command %d: %s", i + 1, s_commands[i]);
-  }
-
-  mn->print_active_speech_commands(data);
-
-  *out_mn = mn;
-  *out_data = data;
-
-  ESP_LOGI(TAG, "MultiNet initialized successfully");
   return ESP_OK;
-
-command_failure:
-  esp_mn_commands_free();
-  s_commands_allocated = false;
-  mn->destroy(data);
-  return ret;
 }
 
-static esp_err_t execute_voice_command(int command_id, uint32_t session) {
-  static const aruka_event_type_t events[] = {
-      ARUKA_EVENT_TASK_COMPLETION_REQUESTED,
-      ARUKA_EVENT_NEXT_TASK_REQUESTED,
-      ARUKA_EVENT_REMIND_LATER_REQUESTED,
-      ARUKA_EVENT_REWARD_CLAIM_REQUESTED,
-      ARUKA_EVENT_PRAISE_RECEIVED
-  };
-  if (command_id < 1 || command_id > 5) return ESP_ERR_INVALID_ARG;
-  ESP_LOGI(TAG, "Intent detected: %s (user request)", s_commands[command_id - 1]);
-  return aruka_behavior_post_voice_event(events[command_id - 1], session);
+static esp_err_t execute_voice_command(int id, uint32_t round) {
+  if (id < 1 || id > COMMAND_COUNT)
+    return ESP_ERR_INVALID_ARG;
+  ESP_LOGI(TAG, "Intent detected: %s", s_commands[id - 1].phrase);
+  return aruka_behavior_post_voice_event(s_commands[id - 1].event, round);
 }
 
-static void wake_detect_task(void * arg) {
-  const esp_mn_iface_t *mn = s_mn;
-  model_iface_data_t *mn_data = s_mn_data;
+// The Behavior queue and API worker own business operations. Voice only
+// waits for their completion and for the speaker to become idle.
+static bool wait_for_feedback(void) {
+  while (!s_stop_requested) {
+    if (aruka_mode_manager_state() == ARUKA_MODE_VOICE_ACTIVE &&
+        !aruka_voice_api_pending() && !aruka_behavior_voice_event_pending() &&
+        !aruka_voice_api_pending() && !aruka_audio_is_busy())
+      return true;
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  return false;
+}
 
-  const int afe_chunk = s_afe->get_fetch_chunksize(s_afe_data);
+static bool post_round_event(aruka_event_type_t event) {
+  if (++s_round_serial == 0)
+    ++s_round_serial;
+  if (aruka_behavior_post_voice_event(event, s_round_serial) != ESP_OK) {
+    ESP_LOGE(TAG, "Cannot enqueue voice event %d", (int)event);
+    return false;
+  }
+  s_active_round = s_round_serial;
+  return true;
+}
 
-  const int mn_chunk = mn->get_samp_chunksize(mn_data);
+static void pause_capture(void) {
+  xEventGroupClearBits(s_ready, AFE_CAPTURE | AFE_PRIMED);
+}
 
-  if (afe_chunk != mn_chunk) {
+static bool start_capture(void) {
+  if (s_stop_requested)
+    return false;
+  if (xSemaphoreTake(s_feed_lock, pdMS_TO_TICKS(100)) != pdTRUE)
+    return false;
+  // Feed and AFE reset must never run concurrently.
+  s_priming_frames = 0;
+  int ret = s_afe->reset_buffer(s_afe_data);
+  xSemaphoreGive(s_feed_lock);
+  if (ret < 0) {
+    ESP_LOGE(TAG, "AFE reset failed: %d", ret);
+    return false;
+  }
+  s_mn->clean(s_mn_data);
+  xEventGroupClearBits(s_ready, AFE_PRIMED);
+  xEventGroupSetBits(s_ready, AFE_CAPTURE);
+  TickType_t start = xTaskGetTickCount();
+  while (!s_stop_requested &&
+         xTaskGetTickCount() - start < pdMS_TO_TICKS(PRIME_TIMEOUT_MS)) {
+    if (xEventGroupWaitBits(s_ready, AFE_PRIMED, pdFALSE, pdTRUE, pdMS_TO_TICKS(40)) &
+        AFE_PRIMED)
+      return !s_stop_requested;
+  }
+  pause_capture();
+  if (!s_stop_requested)
+    ESP_LOGE(TAG, "AFE priming timed out");
+  return false;
+}
+
+// A listening window may extend by at most one second for speech that
+// was already present before its deadline. All times are relative ticks.
+static bool listening_open(TickType_t elapsed, bool speech_seen, TickType_t last_speech) {
+  const TickType_t duration = pdMS_TO_TICKS(LISTEN_MS);
+  return elapsed < duration ||
+         (speech_seen && duration - last_speech <= pdMS_TO_TICKS(RECENT_SPEECH_MS) &&
+          elapsed < duration + pdMS_TO_TICKS(SPEECH_GRACE_MS));
+}
+
+// Return a command ID, 0 to end the session, or -1 to rearm after playback.
+// Voice only recognizes commands; Behavior owns task/wish semantics.
+static int listen_for_command(void) {
+  const TickType_t start = xTaskGetTickCount();
+  TickType_t last_speech = 0;
+  bool speech_seen = false;
+  ESP_LOGI(TAG, "Voice LISTENING (%d seconds)", LISTEN_MS / 1000);
+
+  while (!s_stop_requested && aruka_mode_manager_state() == ARUKA_MODE_VOICE_ACTIVE) {
+    if (!listening_open(xTaskGetTickCount() - start, speech_seen, last_speech))
+      break;
+    afe_fetch_result_t * frame = s_afe->fetch_with_delay(s_afe_data, pdMS_TO_TICKS(100));
+    if (s_stop_requested)
+      return 0;
+    TickType_t elapsed = xTaskGetTickCount() - start;
+    if (!listening_open(elapsed, speech_seen, last_speech))
+      break;
+    if (!frame || frame->ret_value == ESP_FAIL || !frame->data) {
+      vTaskDelay(1);
+      continue;
+    }
+    // Never recognize unexpected audio from the device itself.
+    if (aruka_audio_is_busy()) {
+      ESP_LOGW(TAG, "Unexpected playback during LISTENING; rearming after feedback");
+      return -1;
+    }
+    if (frame->vad_state == VAD_SPEECH && elapsed < pdMS_TO_TICKS(LISTEN_MS)) {
+      last_speech = elapsed;
+      speech_seen = true;
+    }
+
+    esp_mn_state_t state = s_mn->detect(s_mn_data, frame->data);
+    if (state == ESP_MN_STATE_TIMEOUT) {
+      s_mn->clean(s_mn_data);
+      speech_seen = false;
+      continue;
+    }
+    if (state != ESP_MN_STATE_DETECTED)
+      continue;
+
+    esp_mn_results_t * result = s_mn->get_results(s_mn_data);
+    if (result && result->num > 0 && result->num <= ESP_MN_RESULT_MAX_NUM) {
+      int id = result->command_id[0];
+      float score = result->prob[0];
+      bool recent_speech =
+          speech_seen && elapsed - last_speech <= pdMS_TO_TICKS(RECENT_SPEECH_MS);
+      ESP_LOGI(TAG,
+               "MultiNet id=%d phrase=%d score=%.3f recent_speech=%d",
+               id,
+               result->phrase_id[0],
+               (double)score,
+               recent_speech);
+      // Use the model's best command; no raw text, rival score or special NEXT policy.
+      if (id >= 1 && id <= COMMAND_COUNT && score > 0.0f && score <= 1.0f &&
+          recent_speech)
+        return id;
+    }
+    s_mn->clean(s_mn_data);
+    speech_seen = false;
+  }
+  if (!s_stop_requested)
+    ESP_LOGI(TAG, "Voice listening ended");
+  return 0;
+}
+
+static void voice_detect_task(void * arg) {
+  (void)arg;
+  int afe_chunk = s_afe->get_fetch_chunksize(s_afe_data);
+  int mn_chunk = s_mn->get_samp_chunksize(s_mn_data);
+  if (afe_chunk <= 0 || afe_chunk != mn_chunk) {
     ESP_LOGE(TAG, "Chunk mismatch: AFE=%d MultiNet=%d", afe_chunk, mn_chunk);
-    ESP_LOGI(TAG, "Detect task stack high-water=%u bytes",
-             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
     park_voice_worker(START_FAILED | DETECT_STOPPED);
     return;
   }
 
-  typedef enum { LOADING, RESPONDING, LISTENING, PROCESSING } voice_phase_t;
-  voice_phase_t phase = LOADING;
-  bool load_sent = false;
-  bool arm_sent = false;
-  bool speech_before_deadline = false;
-  uint32_t session = 0;
-  TickType_t listening_since = 0;
-  const TickType_t listen_ticks = pdMS_TO_TICKS(20000);
-  const TickType_t grace_ticks = pdMS_TO_TICKS(1000);
-
-  ESP_LOGI(TAG, "Voice LOADING");
   xEventGroupSetBits(s_ready, DETECT_READY);
-  while (!s_stop_requested) {
-    afe_fetch_result_t *result = s_afe->fetch_with_delay(s_afe_data, pdMS_TO_TICKS(100));
-    if (!result || result->ret_value == ESP_FAIL) result = NULL;
-    if (aruka_mode_manager_state() != ARUKA_MODE_VOICE_ACTIVE) continue;
+  ESP_LOGI(TAG, "Voice LOADING");
+  // Exactly one initial load per activation. NEXT TASK is dispatched only
+  // through the recognized command event, never through this loop itself.
+  if (wait_for_feedback() && post_round_event(ARUKA_EVENT_VOICE_LOAD)) {
+    while (wait_for_feedback()) {
+      ESP_LOGI(TAG, "Voice RESPONDING / preparing next listening window");
+      if (!post_round_event(ARUKA_EVENT_VOICE_ROUND_READY) || !wait_for_feedback() ||
+          !start_capture())
+        break;
 
-    bool audio = aruka_audio_is_busy();
-    bool pending = aruka_behavior_voice_event_pending() || aruka_voice_api_pending();
-    if (phase == LOADING && !load_sent) {
-      if (pending || audio) continue;
-      if (++s_session_serial == 0) ++s_session_serial;
-      s_active_session = s_session_serial;
-      load_sent = aruka_behavior_post_voice_event(ARUKA_EVENT_VOICE_LOAD, s_active_session) == ESP_OK;
-      continue;
-    }
-    if (phase == LOADING || phase == PROCESSING || phase == RESPONDING) {
-      if (phase != RESPONDING && (audio || !pending)) {
-        phase = RESPONDING;
-        ESP_LOGD(TAG, "Voice RESPONDING");
-      }
-      if (audio || pending) continue;
-      if (!arm_sent) {
-        if (++s_session_serial == 0) ++s_session_serial;
-        session = s_active_session = s_session_serial;
-        arm_sent = aruka_behavior_post_voice_event(ARUKA_EVENT_VOICE_ROUND_READY, session) == ESP_OK;
+      int command = listen_for_command();
+      pause_capture();
+      if (!command || s_stop_requested ||
+          aruka_mode_manager_state() != ARUKA_MODE_VOICE_ACTIVE)
+        break;
+      if (command < 0 || aruka_audio_is_busy())
         continue;
+
+      ESP_LOGI(TAG,
+               "Voice PROCESSING round=%lu command=%s",
+               (unsigned long)s_active_round,
+               s_commands[command - 1].phrase);
+      if (execute_voice_command(command, s_active_round) != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot dispatch recognized command");
+        break;
       }
-      mn->clean(mn_data);
-      listening_since = xTaskGetTickCount();
-      speech_before_deadline = false;
-      arm_sent = false;
-      phase = LISTENING;
-      ESP_LOGI(TAG, "Voice LISTENING (20 seconds)");
-      continue;
+      // Next iteration waits for API, Behavior and WAV feedback to finish.
     }
-
-    TickType_t elapsed = xTaskGetTickCount() - listening_since;
-    if (elapsed < listen_ticks && result) speech_before_deadline = result->vad_state == VAD_SPEECH;
-    if (elapsed >= listen_ticks && (!speech_before_deadline || elapsed >= listen_ticks + grace_ticks)) {
-      ESP_LOGI(TAG, "Voice session timed out");
-      break;
-    }
-    if (!result || audio || pending) continue;
-    esp_mn_state_t state = mn->detect(mn_data, result->data);
-    if (state == ESP_MN_STATE_TIMEOUT) {
-      mn->clean(mn_data);
-      continue;
-    }
-    if (state != ESP_MN_STATE_DETECTED) continue;
-    esp_mn_results_t *cmd = mn->get_results(mn_data);
-    if (!cmd || cmd->num == 0 || execute_voice_command(cmd->command_id[0], session) != ESP_OK) {
-      mn->clean(mn_data);
-      continue;
-    }
-    ESP_LOGI(TAG, "Voice PROCESSING command=%d", cmd->command_id[0]);
-    phase = PROCESSING;
   }
-
-  if (s_active_session)
-    (void)aruka_behavior_end_voice_session(s_active_session);
-  ESP_LOGI(TAG, "Detect task stack high-water=%u bytes",
-           (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+  pause_capture();
+  s_stop_requested = true;
+  if (s_active_round)
+    (void)aruka_behavior_end_voice_session(s_active_round);
   s_running = false;
   park_voice_worker(DETECT_STOPPED);
 }
 
 esp_err_t aruka_voice_init(void) {
-  if (s_running || s_feed_task || s_detect_task || s_mic || s_models || s_afe_data || s_mn_data)
+  if (s_running || s_feed_task || s_detect_task || s_mic || s_models || s_afe_data ||
+      s_mn_data || s_ready || s_feed_lock)
     return ESP_ERR_INVALID_STATE;
   s_stop_requested = false;
-  ESP_LOGI(TAG, "Initializing touch-activated ESP-SR voice...");
-  aruka_log_memory("voice activation before allocations");
-  esp_err_t admission = aruka_voice_memory_admission();
-  if (admission != ESP_OK) return admission;
+  esp_err_t ret = aruka_voice_memory_admission();
+  if (ret != ESP_OK)
+    return ret;
 
-  // Initialize the onboard microphone.
+  ret = ESP_FAIL;
   s_mic = bsp_audio_codec_microphone_init();
-
-  if (!s_mic) {
-    ESP_LOGE(TAG, "Microphone init failed");
-    return ESP_FAIL;
-  }
-
+  if (!s_mic)
+    goto fail;
   esp_codec_dev_sample_info_t format = {
       .sample_rate = SAMPLE_RATE,
       .channel = 1,
       .bits_per_sample = 16,
   };
-
-  if (esp_codec_dev_open(s_mic, &format) != 0) {
-    ESP_LOGE(TAG, "Cannot open microphone");
-    return ESP_FAIL;
-  }
+  if (esp_codec_dev_open(s_mic, &format) != 0)
+    goto fail;
   s_mic_opened = true;
 
-  // The model partition is named "model".
   s_models = esp_srmodel_init("model");
-
-  if (!s_models || s_models->num == 0) {
-    ESP_LOGE(TAG, "No ESP-SR models found");
-    return ESP_FAIL;
-  }
-
-  ESP_LOGI(TAG, "Found %d speech models", s_models->num);
-
-  // One microphone channel: "M".
+  if (!s_models || s_models->num == 0)
+    goto fail;
   afe_config_t * config = afe_config_init("M", s_models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
-
-  if (!config) {
-    ESP_LOGE(TAG, "AFE config failed");
-    return ESP_FAIL;
-  }
-
-  // Voice is explicitly armed by touch; do not allocate or execute WakeNet.
+  if (!config)
+    goto fail;
   config->wakenet_init = false;
   config->vad_init = true;
-  ESP_LOGI(TAG, "AFE input M (no playback reference); half-duplex output suppression enabled");
-
   s_afe = esp_afe_handle_from_config(config);
-
-  if (!s_afe) {
-    ESP_LOGE(TAG, "AFE interface init failed");
-    afe_config_free(config);
-    return ESP_FAIL;
-  }
-
-  s_afe_data = s_afe->create_from_config(config);
+  if (s_afe)
+    s_afe_data = s_afe->create_from_config(config);
   afe_config_free(config);
+  if (!s_afe_data)
+    goto fail;
 
-  if (!s_afe_data) {
-    ESP_LOGE(TAG, "AFE instance creation failed");
-    return ESP_FAIL;
-  }
-  aruka_log_memory("voice AFE initialized");
-
-  esp_err_t ret = init_multinet(&s_mn, &s_mn_data);
-  if (ret != ESP_OK) return ret;
-  aruka_log_memory("voice MultiNet initialized");
+  ret = init_multinet();
+  if (ret != ESP_OK)
+    goto fail;
+  ret = ESP_ERR_NO_MEM;
   s_ready = xEventGroupCreate();
-  if (!s_ready) return ESP_ERR_NO_MEM;
+  s_feed_lock = xSemaphoreCreateMutex();
+  if (!s_ready || !s_feed_lock)
+    goto fail;
 
-  BaseType_t feed_ok = create_voice_task(
-      audio_feed_task, "aruka_audio_feed", 8192, 5, 0, &s_feed_task, &s_feed_caps);
-
-  if (feed_ok != pdPASS) {
-    ESP_LOGE(TAG, "Cannot create feed task");
-    ESP_LOGE(TAG, "Cannot create feed task (internal free=%u, PSRAM free=%u)",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    return ESP_ERR_NO_MEM;
-  }
-
-  BaseType_t detect_ok = create_voice_task(
-      wake_detect_task, "aruka_voice_detect", 8192, 5, 1, &s_detect_task, &s_detect_caps);
-
-  if (detect_ok != pdPASS) {
-    ESP_LOGE(TAG, "Cannot create detection task");
-    ESP_LOGE(TAG, "Cannot create detection task (internal free=%u, PSRAM free=%u)",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    s_stop_requested = true;
-    if (s_mic_opened) {
-      (void)esp_codec_dev_close(s_mic);
-      s_mic_opened = false;
-    }
-    xEventGroupWaitBits(s_ready, FEED_STOPPED, pdFALSE, pdTRUE, pdMS_TO_TICKS(3000));
-    return ESP_ERR_NO_MEM;
-  }
-
-  // Wait for either readiness or an explicit task failure; a failed task must
-  // not force the full startup timeout while the other task continues.
-  TickType_t start = xTaskGetTickCount();
-  EventBits_t ready;
-  while (true) {
-    ready = xEventGroupGetBits(s_ready);
-    if ((ready & (FEED_READY | DETECT_READY)) == (FEED_READY | DETECT_READY) ||
-        (ready & (START_FAILED | FEED_STOPPED | DETECT_STOPPED)) ||
-        xTaskGetTickCount() - start >= pdMS_TO_TICKS(10000)) break;
-    vTaskDelay(pdMS_TO_TICKS(50));
-  }
-  if ((ready & (START_FAILED | FEED_STOPPED | DETECT_STOPPED)) ||
-      !s_feed_task || !s_detect_task ||
-      (ready & (FEED_READY | DETECT_READY)) !=
-      (FEED_READY | DETECT_READY)) {
-    ESP_LOGE(TAG, "Voice task startup failed/timed out");
-    return ESP_FAIL;
-  }
-  ESP_LOGI(TAG, "Aruka voice system initialized");
   s_running = true;
-  ESP_LOGI(TAG, "Voice task stack high-water feed=%u detect=%u bytes",
-           (unsigned)(uxTaskGetStackHighWaterMark(s_feed_task) * sizeof(StackType_t)),
-           (unsigned)(uxTaskGetStackHighWaterMark(s_detect_task) * sizeof(StackType_t)));
-  aruka_log_memory("voice recognition ready");
+  if (create_voice_task(
+          audio_feed_task, "aruka_audio_feed", 8192, 5, 0, &s_feed_task, &s_feed_caps) !=
+      pdPASS)
+    goto fail;
+  if (create_voice_task(voice_detect_task,
+                        "aruka_voice_detect",
+                        8192,
+                        5,
+                        1,
+                        &s_detect_task,
+                        &s_detect_caps) != pdPASS)
+    goto fail;
 
-  return ESP_OK;
+  TickType_t start = xTaskGetTickCount();
+  const EventBits_t ready_mask = FEED_READY | DETECT_READY;
+  while (xTaskGetTickCount() - start < pdMS_TO_TICKS(10000)) {
+    EventBits_t bits = xEventGroupGetBits(s_ready);
+    if (bits & (START_FAILED | FEED_STOPPED | DETECT_STOPPED))
+      break;
+    if ((bits & ready_mask) == ready_mask) {
+      aruka_log_memory("voice ready");
+      return ESP_OK;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  ret = ESP_FAIL;
+
+fail:
+  ESP_LOGE(TAG, "Voice startup failed: %s", esp_err_to_name(ret));
+  {
+    esp_err_t cleanup = aruka_voice_stop();
+    return cleanup == ESP_OK ? ret : cleanup;
+  }
 }
 
 esp_err_t aruka_voice_stop(void) {
-  if (!s_running && !s_feed_task && !s_detect_task && !s_mic && !s_models &&
-      !s_afe && !s_afe_data && !s_mn && !s_mn_data && !s_ready)
+  if (!s_running && !s_feed_task && !s_detect_task && !s_mic && !s_models && !s_afe &&
+      !s_afe_data && !s_mn && !s_mn_data && !s_ready && !s_feed_lock)
     return ESP_OK;
   s_stop_requested = true;
+  s_running = false;
   if (s_mic && s_mic_opened) {
-    (void)esp_codec_dev_close(s_mic); // unblocks a pending PCM read
+    (void)esp_codec_dev_close(s_mic);  // unblocks a pending PCM read
     s_mic_opened = false;
   }
   EventBits_t required = 0;
-  if (s_feed_task) required |= FEED_STOPPED;
-  if (s_detect_task) required |= DETECT_STOPPED;
+  if (s_feed_task)
+    required |= FEED_STOPPED;
+  if (s_detect_task)
+    required |= DETECT_STOPPED;
   EventBits_t stopped = required;
   if (required && s_ready) {
-    stopped = xEventGroupWaitBits(s_ready, required, pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
+    stopped =
+        xEventGroupWaitBits(s_ready, required, pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
   }
   if ((stopped & required) != required) {
     ESP_LOGE(TAG, "Voice workers did not stop; retaining resources they may access");
@@ -501,7 +551,8 @@ esp_err_t aruka_voice_stop(void) {
   TickType_t park_start = xTaskGetTickCount();
   while ((s_feed_task && eTaskGetState(s_feed_task) != eSuspended) ||
          (s_detect_task && eTaskGetState(s_detect_task) != eSuspended)) {
-    if (xTaskGetTickCount() - park_start >= pdMS_TO_TICKS(500)) return ESP_ERR_TIMEOUT;
+    if (xTaskGetTickCount() - park_start >= pdMS_TO_TICKS(500))
+      return ESP_ERR_TIMEOUT;
     vTaskDelay(1);
   }
   delete_voice_worker(&s_feed_task, s_feed_caps);
@@ -510,17 +561,30 @@ esp_err_t aruka_voice_stop(void) {
     esp_mn_commands_free();
     s_commands_allocated = false;
   }
-  if (s_mn_data && s_mn) s_mn->destroy(s_mn_data);
+  if (s_mn_data && s_mn)
+    s_mn->destroy(s_mn_data);
   s_mn_data = NULL;
   s_mn = NULL;
-  if (s_afe_data && s_afe) s_afe->destroy(s_afe_data);
+  if (s_afe_data && s_afe)
+    s_afe->destroy(s_afe_data);
   s_afe_data = NULL;
   s_afe = NULL;
-  if (s_models) esp_srmodel_deinit(s_models);
+  if (s_models)
+    esp_srmodel_deinit(s_models);
   s_models = NULL;
-  if (s_mic) { esp_codec_dev_delete(s_mic); s_mic = NULL; }
-  if (s_ready) { vEventGroupDelete(s_ready); s_ready = NULL; }
-  s_active_session = 0;
+  if (s_mic) {
+    esp_codec_dev_delete(s_mic);
+    s_mic = NULL;
+  }
+  if (s_feed_lock) {
+    vSemaphoreDelete(s_feed_lock);
+    s_feed_lock = NULL;
+  }
+  if (s_ready) {
+    vEventGroupDelete(s_ready);
+    s_ready = NULL;
+  }
+  s_active_round = 0;
   s_running = false;
   s_stop_requested = false;
   ESP_LOGI(TAG, "Voice session stopped; ESP-SR allocations released");
@@ -528,4 +592,6 @@ esp_err_t aruka_voice_stop(void) {
   return ESP_OK;
 }
 
-bool aruka_voice_is_running(void) { return s_running; }
+bool aruka_voice_is_running(void) {
+  return s_running;
+}

@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
 #include "network.h"
 
 typedef enum {
@@ -16,6 +17,7 @@ typedef enum {
   ARUKA_API_UNAVAILABLE,
   ARUKA_API_NO_TASK,
   ARUKA_API_NO_WISH,
+  ARUKA_API_REDEEM_NOT_READY,
   ARUKA_API_UNCONFIRMED,
 } aruka_voice_outcome_t;
 
@@ -35,8 +37,9 @@ typedef struct {
 } aruka_voice_api_result_t;
 
 // Single-slot handoff between Behavior (submit/take) and the HTTPS worker.
-bool aruka_voice_api_submit(aruka_voice_operation_t operation, uint32_t interaction_id,
-                            const aruka_voice_cursor_t *cursor);
+bool aruka_voice_api_submit(aruka_voice_operation_t operation,
+                            uint32_t interaction_id,
+                            const aruka_voice_cursor_t * cursor);
 bool aruka_voice_api_pending(void);
-bool aruka_voice_api_take(aruka_voice_api_result_t *result);
-bool aruka_voice_api_service(aruka_http_response_t *response);
+bool aruka_voice_api_take(aruka_voice_api_result_t * result);
+bool aruka_voice_api_service(aruka_http_response_t * response);

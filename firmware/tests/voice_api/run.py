@@ -23,3 +23,9 @@ with tempfile.TemporaryDirectory() as tmp:
         "-I", str(firmware / "main"), str(root / "behavior_test.c"), "-o", str(behavior),
     ], check=True)
     subprocess.run([str(behavior)], check=True)
+    recognition = Path(tmp) / "voice-recognition-test"
+    subprocess.run([
+        "cc", "-std=gnu11", "-I", str(firmware / "main"),
+        str(root / "recognition_test.c"), "-o", str(recognition),
+    ], check=True)
+    subprocess.run([str(recognition)], check=True)

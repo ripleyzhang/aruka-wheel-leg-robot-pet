@@ -77,6 +77,31 @@ int main(void) {
   };
   CHECK(ARUKA_API_NEXT, ARUKA_API_OK, &loaded.cursor, next);
 
+  const step_t legacy_first[] = {
+    {ARUKA_HTTP_GET, "/api/device/tasks/next", 404, NULL},
+    {ARUKA_HTTP_GET, "/api/device/tasks", 200,
+     OK("{\"pending\":[" TASK(ID, "pending") "," TASK(ID2, "pending") "]}")},
+  };
+  CHECK(ARUKA_API_LOAD, ARUKA_API_OK, NULL, legacy_first);
+  const step_t legacy_after_server_failure[] = {
+    {ARUKA_HTTP_GET, "/api/device/tasks/next", 500, NULL},
+    {ARUKA_HTTP_GET, "/api/device/tasks/next", 500, NULL},
+    {ARUKA_HTTP_GET, "/api/device/tasks", 200, OK("{\"pending\":[" TASK(ID, "pending") "]}")},
+  };
+  CHECK(ARUKA_API_LOAD, ARUKA_API_OK, NULL, legacy_after_server_failure);
+  const step_t legacy_next[] = {
+    {ARUKA_HTTP_GET, "/api/device/tasks/next?category=work&sort_order=4&id=" ID, 404, NULL},
+    {ARUKA_HTTP_GET, "/api/device/tasks", 200,
+     OK("{\"pending\":[" TASK(ID, "pending") "," TASK(ID2, "pending") "]}")},
+  };
+  aruka_voice_api_result_t fallback = CHECK(ARUKA_API_NEXT, ARUKA_API_OK, &loaded.cursor, legacy_next);
+  assert(strcmp(fallback.cursor.id, ID2) == 0);
+  const step_t legacy_empty[] = {
+    {ARUKA_HTTP_GET, "/api/device/tasks/next", 404, NULL},
+    {ARUKA_HTTP_GET, "/api/device/tasks", 200, OK("{\"pending\":[]}")},
+  };
+  CHECK(ARUKA_API_LOAD, ARUKA_API_NO_TASK, NULL, legacy_empty);
+
   const step_t complete[] = {
     {ARUKA_HTTP_POST, "/api/device/tasks/" ID "/complete", 0, NULL},
     {ARUKA_HTTP_POST, "/api/device/tasks/" ID "/complete", 200,
@@ -95,6 +120,25 @@ int main(void) {
   };
   CHECK(ARUKA_API_REDEEM, ARUKA_API_OK, NULL, redeem);
   const step_t none[] = {{ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", 200, OK("{\"reward\":null,\"points_balance\":0}")}};
+  CHECK(ARUKA_API_REDEEM, ARUKA_API_NO_WISH, NULL, none);
+  const step_t server_failure[] = {
+    {ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", 500,
+     "{\"success\":false,\"error\":{\"code\":\"DATABASE_ERROR\",\"message\":\"private detail\"}}"},
+    {ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", 500, "<html>upstream error</html>"},
+  };
+  CHECK(ARUKA_API_REDEEM, ARUKA_API_UNCONFIRMED, NULL, server_failure);
+  CHECK(ARUKA_API_REDEEM, ARUKA_API_NO_WISH, NULL, none);
+  const step_t missing_schema[] = {
+    {ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", 503,
+     "{\"success\":false,\"error\":{\"code\":\"VOICE_REDEMPTION_NOT_READY\"}}"},
+  };
+  CHECK(ARUKA_API_REDEEM, ARUKA_API_REDEEM_NOT_READY, NULL, missing_schema);
+  const step_t unsafe_to_repeat[] = {
+    {ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", 0, NULL},
+    {ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", 503,
+     "{\"success\":false,\"error\":{\"code\":\"VOICE_REDEMPTION_NOT_READY\"}}"},
+  };
+  CHECK(ARUKA_API_REDEEM, ARUKA_API_UNCONFIRMED, NULL, unsafe_to_repeat);
   CHECK(ARUKA_API_REDEEM, ARUKA_API_NO_WISH, NULL, none);
   const step_t unauthorized[] = {{ARUKA_HTTP_GET, "/api/device/tasks/next", 401, NULL}};
   CHECK(ARUKA_API_NEXT, ARUKA_API_UNAVAILABLE, NULL, unauthorized);

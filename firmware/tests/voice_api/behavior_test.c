@@ -80,8 +80,13 @@ int main(void) {
     assert(last_operation == ARUKA_API_NEXT && target.sort_order == (int)round - 5);
     task_result(ARUKA_API_NEXT, round, (int)round - 4);
   }
+  aruka_voice_cursor_t cursor_before_grant = s_voice_cursor;
+  present_voice_result((aruka_voice_api_result_t){.operation = ARUKA_API_REDEEM,
+      .outcome = ARUKA_API_UNCONFIRMED, .interaction_id = 29});
+  assert(s_voice_task_loaded && strcmp(s_voice_cursor.id, cursor_before_grant.id) == 0 &&
+         s_voice_cursor.sort_order == cursor_before_grant.sort_order);
   command(ARUKA_EVENT_TASK_COMPLETION_REQUESTED, 30);
-  assert(last_operation == ARUKA_API_COMPLETE && target.sort_order == 25);
+  assert(last_operation == ARUKA_API_COMPLETE && target.sort_order == 25 && strcmp(target.id, cursor_before_grant.id) == 0);
   unsigned before = requests;
   event(ARUKA_EVENT_TASK_COMPLETION_REQUESTED, 30);
   assert(requests == before);
