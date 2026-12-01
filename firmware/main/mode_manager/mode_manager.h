@@ -38,3 +38,4 @@ typedef enum {
 
 // One outstanding reminder owned by the serialized worker.
 aruka_reminder_result_t aruka_mode_manager_take_reminder_result(void);
+void aruka_mode_manager_set_reminder_title(const char *title);

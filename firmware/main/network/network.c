@@ -244,12 +244,15 @@ static void poll_reminder_commands(void) {
   network_diag("before command json parse");
   cJSON *root = cJSON_ParseWithLength(response->body, response->body_len);
   network_diag("after command json parse");
-  cJSON *commands = root ? cJSON_GetObjectItemCaseSensitive(root, "commands") : NULL;
+  cJSON *data = root ? cJSON_GetObjectItemCaseSensitive(root, "data") : NULL;
+  cJSON *commands = data ? cJSON_GetObjectItemCaseSensitive(data, "commands") : NULL;
   if (!cJSON_IsArray(commands)) { cJSON_Delete(root); return; }
   cJSON *command = NULL;
   cJSON_ArrayForEach(command, commands) {
     cJSON *type = cJSON_GetObjectItemCaseSensitive(command, "command_type");
     cJSON *id = cJSON_GetObjectItemCaseSensitive(command, "id");
+    cJSON *payload = cJSON_GetObjectItemCaseSensitive(command, "payload");
+    cJSON *title = cJSON_GetObjectItemCaseSensitive(payload, "title");
     if (!cJSON_IsString(type) || strcmp(type->valuestring, "TASK_REMINDER") != 0 ||
         !cJSON_IsString(id) || strlen(id->valuestring) != 36) continue;
     if (strcmp(id->valuestring, s_last_reminder_id) == 0) {
@@ -263,6 +266,7 @@ static void poll_reminder_commands(void) {
     if (err != ESP_OK || response->status_code < 200 || response->status_code >= 300 ||
         !reminder_acknowledged(response, id->valuestring)) continue;
     if (aruka_mode_manager_state() != ARUKA_MODE_IDLE) break;
+    aruka_mode_manager_set_reminder_title(cJSON_IsString(title) ? title->valuestring : "Task reminder");
     esp_err_t posted = aruka_mode_manager_post(ARUKA_MODE_EVENT_REMINDER);
     if (posted == ESP_OK) {
       strlcpy(s_inflight_reminder, id->valuestring, sizeof(s_inflight_reminder));

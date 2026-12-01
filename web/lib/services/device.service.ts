@@ -26,7 +26,20 @@ export async function deviceCommands(deviceId:string){
   if(expired?.length){const ids=expired.map(row=>row.id);const {error:reminderError}=await db.from("task_reminders").update({status:"expired"}).in("command_id",ids).eq("status","dispatched");if(reminderError)dbError(reminderError);}
   const {data,error}=await db.from("robot_commands").select("id,command_type,payload,status,created_at,expires_at")
     .eq("device_id",deviceId).in("status",["pending","acknowledged"]).order("created_at").limit(100);
-  if(error)dbError(error);return data??[];
+  if(error)dbError(error);
+  const commands=data??[];
+  const taskIds=[...new Set(commands.filter(c=>c.command_type==="TASK_REMINDER")
+    .map(c=>typeof c.payload==="object"&&c.payload&&!Array.isArray(c.payload)?c.payload.task_id:null)
+    .filter((id):id is string=>typeof id==="string"))];
+  if(!taskIds.length)return commands;
+  const {data:tasks,error:taskError}=await db.from("tasks").select("id,title").in("id",taskIds).is("deleted_at",null);
+  if(taskError)dbError(taskError);
+  const titles=new Map((tasks??[]).map(task=>[task.id,task.title]));
+  return commands.map(command=>{
+    if(command.command_type!=="TASK_REMINDER"||!command.payload||typeof command.payload!=="object"||Array.isArray(command.payload))return command;
+    const title=titles.get(String(command.payload.task_id));
+    return title?{...command,payload:{...command.payload,title}}:command;
+  });
 }
 export async function acknowledgeCommand(deviceId:string,id:string){
   const {data,error}=await getDatabase().rpc("ack_robot_command",{p_command_id:id,p_device_id:deviceId});if(error)dbError(error);

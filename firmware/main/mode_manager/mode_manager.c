@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "voice/voice.h"
 #include "behavior/behavior.h"
+#include <string.h>
 
 static const char *TAG = "ARUKA_MODE";
 static QueueHandle_t s_events;
@@ -21,6 +22,13 @@ static TickType_t s_mode_started;
 static uint32_t s_audio_token;
 static bool s_reminder_playing;
 static int s_reminder_result;
+static bool s_voice_after_audio;
+static char s_reminder_title[96];
+
+void aruka_mode_manager_set_reminder_title(const char *title) {
+  if (!title) title = "Task reminder";
+  strlcpy(s_reminder_title, title, sizeof(s_reminder_title));
+}
 
 aruka_reminder_result_t aruka_mode_manager_take_reminder_result(void) {
   return __atomic_exchange_n(&s_reminder_result, ARUKA_REMINDER_WAITING, __ATOMIC_ACQ_REL);
@@ -130,6 +138,7 @@ static void play_reminder(void) {
   aruka_log_memory("before audio reminder");
   (void)aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
   set_state(ARUKA_MODE_AUDIO_ONLY);
+  aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : "Task reminder");
   s_mode_started = xTaskGetTickCount();
   if (++s_audio_token == 0) ++s_audio_token;
   esp_err_t err = aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token);
@@ -199,6 +208,10 @@ static void process_event(aruka_mode_event_t event) {
     (void)release_resources();
     return;
   }
+  if (event == ARUKA_MODE_EVENT_TOUCH_VOICE && s_state == ARUKA_MODE_AUDIO_ONLY) {
+    s_voice_after_audio = true;
+    return;
+  }
   if (event == ARUKA_MODE_EVENT_STOP || event == ARUKA_MODE_EVENT_VISION_COMPLETE) {
     if (s_state == ARUKA_MODE_AUDIO_ONLY) (void)aruka_audio_cancel();
     else if (is_active(s_state)) (void)release_resources();
@@ -242,6 +255,10 @@ static void manager_task(void *arg) {
       (void)release_resources();
     } else if (s_state == ARUKA_MODE_RELEASING) {
       (void)release_resources();
+    }
+    if (s_state == ARUKA_MODE_IDLE && s_voice_after_audio) {
+      s_voice_after_audio = false;
+      (void)activate_voice();
     }
     if (s_state == ARUKA_MODE_VOICE_ACTIVE &&
         aruka_network_get_state() != ARUKA_NET_CONNECTED) {

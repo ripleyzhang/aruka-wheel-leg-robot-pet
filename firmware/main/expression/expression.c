@@ -84,7 +84,7 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
   bool idle = state == ARUKA_UI_IDLE;
   bool voice = state == ARUKA_UI_VOICE_ACTIVE;
   bool vision = state == ARUKA_UI_VISION_ACTIVE;
-  set_hidden(s_voice_button, !idle);
+  set_hidden(s_voice_button, !(idle || state == ARUKA_UI_AUDIO_ONLY));
   set_hidden(s_explore_button, !idle);
   set_hidden(s_exit_button, !voice);
   set_hidden(s_stop_button, !vision);
@@ -113,7 +113,8 @@ esp_err_t aruka_expression_set_mode_ui(aruka_expression_ui_state_t state) {
 
 void aruka_expression_show_voice_message(const char *message) {
   if (!message || !s_initialized || !bsp_display_lock(1000)) return;
-  if (s_ui_state == ARUKA_UI_VOICE_ACTIVE) lv_label_set_text(s_mode_status, message);
+  if (s_ui_state == ARUKA_UI_VOICE_ACTIVE || s_ui_state == ARUKA_UI_AUDIO_ONLY)
+    lv_label_set_text(s_mode_status, message);
   bsp_display_unlock();
 }
 
