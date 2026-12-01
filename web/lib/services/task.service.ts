@@ -10,6 +10,41 @@ const columns="id,title,category,due_date,scheduled_date,reward_points,reminder_
 function map(row:Row):Task {return {id:row.id,title:row.title,category:row.category,due_date:row.due_date,scheduled_date:row.scheduled_date,reward_points:row.reward_points,reminder_time:row.reminder_time,sort_order:row.sort_order,status:row.status};}
 function rowResult(data:unknown):Task {if(!data||typeof data!=="object"||!("id" in data)) throw new AppError("DATABASE_ERROR","Unexpected database result.",500);return map(data as Row);}
 
+export type TaskCursor = Pick<Task, "category" | "sort_order" | "id">;
+export type DeviceTask = Pick<Task, "id" | "title" | "category" | "sort_order" | "status">;
+const categoryOrder: Record<Task["category"], number> = {
+  coursework: 0,
+  work: 1,
+  daily_life: 2,
+};
+function followsCursor(row: Pick<Row, "category" | "sort_order" | "id">, cursor: TaskCursor): boolean {
+  const categoryDifference = categoryOrder[row.category] - categoryOrder[cursor.category];
+  if (categoryDifference !== 0) return categoryDifference > 0;
+  if (row.sort_order !== cursor.sort_order) return row.sort_order > cursor.sort_order;
+  return row.id.toLowerCase() > cursor.id.toLowerCase();
+}
+
+/** Read the next ordered pending row directly; this route does not depend on a database RPC. */
+export async function getNextPendingTask(cursor: TaskCursor | null): Promise<DeviceTask | null> {
+  for (let offset = 0; offset <= 10000; offset += 1000) {
+    const { data, error } = await getDatabase()
+      .from("tasks")
+      .select("id,title,category,sort_order,status")
+      .eq("status", "pending")
+      .is("deleted_at", null)
+      .order("category")
+      .order("sort_order")
+      .order("id")
+      .range(offset, offset + 999);
+    if (error) dbError(error);
+    const rows = (data ?? []) as Array<Pick<Row, "id" | "title" | "category" | "sort_order" | "status">>;
+    const next = rows.find((row) => !cursor || followsCursor(row, cursor));
+    if (next) return next;
+    if (rows.length < 1000) return null;
+  }
+  throw new AppError("LIMIT_EXCEEDED", "Too many tasks for this classroom board.", 500);
+}
+
 export async function listTasks():Promise<Task[]> {
   const result:Task[]=[];
   for(let offset=0;offset<=10000;offset+=1000){

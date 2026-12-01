@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { authenticateDevice } from "@/lib/device/auth";
-import { AppError, dbError, fail, ok } from "@/lib/api/responses";
-import { getDatabase } from "@/lib/supabase/server";
+import { fail, ok } from "@/lib/api/responses";
+import { getNextPendingTask } from "@/lib/services/task.service";
 
 const cursor = z.strictObject({
   category: z.enum(["coursework", "work", "daily_life"]),
@@ -14,22 +14,7 @@ export async function GET(request: Request) {
     await authenticateDevice(request);
     const params = new URL(request.url).searchParams;
     const after = params.size ? cursor.parse(Object.fromEntries(params)) : null;
-    const { data, error } = await getDatabase().rpc("voice_next_task", {
-      p_category: after?.category ?? null,
-      p_sort_order: after?.sort_order ?? null,
-      p_id: after?.id ?? null,
-    });
-    if (error) {
-      console.error("voice_navigation.rpc_error", {
-        code: error.code,
-        hasCursor: after !== null,
-        revision: process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12),
-      });
-      if (error.code === "PGRST202" || error.code === "42883")
-        throw new AppError("VOICE_NAVIGATION_NOT_READY", "Voice navigation is not available yet.", 503);
-      dbError(error);
-    }
-    return ok({ task: data });
+    return ok({ task: await getNextPendingTask(after) });
   } catch (error) {
     return fail(error);
   }

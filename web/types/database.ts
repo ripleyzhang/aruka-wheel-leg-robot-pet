@@ -509,10 +509,6 @@ export type Database = {
           isSetofReturn: true
         }
       }
-      voice_next_task: {
-        Args: { p_category: Database["public"]["Enums"]["task_category"] | null; p_sort_order: number | null; p_id: string | null }
-        Returns: Json
-      }
       voice_redeem_first: {
         Args: { p_device_id: string; p_operation_id: string }
         Returns: Json
