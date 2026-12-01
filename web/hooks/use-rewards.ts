@@ -12,5 +12,10 @@ export function useRewardActions(){
   const update=useMutation({mutationFn:({id,input}:{id:string;input:RewardFields})=>api<Reward>(`/api/rewards/${id}`,"PATCH",input),onSuccess:refreshRewards});
   const remove=useMutation({mutationFn:(id:string)=>api(`/api/rewards/${id}`,"DELETE"),onSuccess:refreshRewards});
   const redeem=useMutation({mutationFn:(id:string)=>api<{reward:Reward;points_balance:number}>(`/api/rewards/${id}/redeem`,"POST"),onSuccess:async()=>{await Promise.all([client.invalidateQueries({queryKey:key}),client.invalidateQueries({queryKey:["points","balance"]}),client.invalidateQueries({queryKey:["points","transactions"]})]);}});
-  return {create,update,remove,redeem};
+  const reorder = useMutation({
+    mutationFn: (input: { expected_ids: string[]; ordered_ids: string[] }) =>
+      api<{ reordered: boolean }>("/api/rewards/reorder", "POST", input),
+    onSettled: refreshRewards,
+  });
+  return {create,update,remove,redeem,reorder};
 }

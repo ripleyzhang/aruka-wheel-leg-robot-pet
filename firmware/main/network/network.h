@@ -31,6 +31,10 @@ esp_err_t aruka_network_get_ip(char *out, size_t out_size);
 bool aruka_network_time_is_synchronized(void);
 esp_err_t aruka_network_get_utc(char *out, size_t out_size);
 
+/* Nonblocking reservation for memory-sensitive activation on the mode task. */
+bool aruka_network_try_reserve_https(void);
+void aruka_network_release_https(void);
+
 /* json_body == NULL sends a bodyless request. URL is relative to API base URL. */
 esp_err_t aruka_https_request(aruka_http_method_t method, const char *path,
                               const char *json_body,

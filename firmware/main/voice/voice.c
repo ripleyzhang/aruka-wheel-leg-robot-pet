@@ -1,4 +1,5 @@
 #include "voice.h"
+#include "recognition_policy.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -7,7 +8,7 @@
 
 #include "audio/audio_player.h"
 #include "behavior.h"
-#include "bsp/esp-box-3.h"
+#include "audio/board_codec.h"
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -29,12 +30,12 @@
 
 #define SAMPLE_RATE 16000
 #define LISTEN_MS 20000
-#define SPEECH_GRACE_MS 1000
 #define RECENT_SPEECH_MS 800
 #define PRIME_TIMEOUT_MS 1200
 
 static const char * TAG = "ARUKA_VOICE";
 
+static aruka_board_codec_t s_mic_owner;
 static esp_codec_dev_handle_t s_mic = NULL;
 static const esp_afe_sr_iface_t * s_afe = NULL;
 static esp_afe_sr_data_t * s_afe_data = NULL;
@@ -73,9 +74,8 @@ static const struct {
 } s_commands[] = {
     {"COMPLETE TASK", ARUKA_EVENT_TASK_COMPLETION_REQUESTED},
     {"NEXT TASK", ARUKA_EVENT_NEXT_TASK_REQUESTED},
-    {"NOT NOW", ARUKA_EVENT_REMIND_LATER_REQUESTED},
     {"GRANT WISH", ARUKA_EVENT_REWARD_CLAIM_REQUESTED},
-    {"THANKS", ARUKA_EVENT_PRAISE_RECEIVED},
+    {"THANK YOU", ARUKA_EVENT_PRAISE_RECEIVED},
 };
 
 #define COMMAND_COUNT ((int)(sizeof(s_commands) / sizeof(s_commands[0])))
@@ -131,6 +131,8 @@ static BaseType_t create_voice_task(TaskFunction_t entry,
 }
 
 static void park_voice_worker(EventBits_t stopped) {
+  ESP_LOGI(TAG, "%s stack high-water=%u bytes", pcTaskGetName(NULL),
+           (unsigned)uxTaskGetStackHighWaterMark(NULL));
   xEventGroupSetBits(s_ready, stopped);
   // The owner deletes the parked worker with its matching allocation API.
   for (;;)
@@ -320,15 +322,6 @@ static bool start_capture(void) {
   return false;
 }
 
-// A listening window may extend by at most one second for speech that
-// was already present before its deadline. All times are relative ticks.
-static bool listening_open(TickType_t elapsed, bool speech_seen, TickType_t last_speech) {
-  const TickType_t duration = pdMS_TO_TICKS(LISTEN_MS);
-  return elapsed < duration ||
-         (speech_seen && duration - last_speech <= pdMS_TO_TICKS(RECENT_SPEECH_MS) &&
-          elapsed < duration + pdMS_TO_TICKS(SPEECH_GRACE_MS));
-}
-
 // Return a command ID, 0 to end the session, or -1 to rearm after playback.
 // Voice only recognizes commands; Behavior owns task/wish semantics.
 static int listen_for_command(void) {
@@ -338,13 +331,13 @@ static int listen_for_command(void) {
   ESP_LOGI(TAG, "Voice LISTENING (%d seconds)", LISTEN_MS / 1000);
 
   while (!s_stop_requested && aruka_mode_manager_state() == ARUKA_MODE_VOICE_ACTIVE) {
-    if (!listening_open(xTaskGetTickCount() - start, speech_seen, last_speech))
+    if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(LISTEN_MS))
       break;
     afe_fetch_result_t * frame = s_afe->fetch_with_delay(s_afe_data, pdMS_TO_TICKS(100));
     if (s_stop_requested)
       return 0;
     TickType_t elapsed = xTaskGetTickCount() - start;
-    if (!listening_open(elapsed, speech_seen, last_speech))
+    if (elapsed >= pdMS_TO_TICKS(LISTEN_MS))
       break;
     if (!frame || frame->ret_value == ESP_FAIL || !frame->data) {
       vTaskDelay(1);
@@ -374,7 +367,8 @@ static int listen_for_command(void) {
       int id = result->command_id[0];
       float score = result->prob[0];
       bool recent_speech =
-          speech_seen && elapsed - last_speech <= pdMS_TO_TICKS(RECENT_SPEECH_MS);
+          speech_seen && elapsed - last_speech <= pdMS_TO_TICKS(RECENT_SPEECH_MS) &&
+          xTaskGetTickCount() - start < pdMS_TO_TICKS(LISTEN_MS);
       ESP_LOGI(TAG,
                "MultiNet id=%d phrase=%d score=%.3f recent_speech=%d",
                id,
@@ -382,8 +376,7 @@ static int listen_for_command(void) {
                (double)score,
                recent_speech);
       // Use the model's best command; no raw text, rival score or special NEXT policy.
-      if (id >= 1 && id <= COMMAND_COUNT && score > 0.0f && score <= 1.0f &&
-          recent_speech)
+      if (aruka_voice_accept_result(id, COMMAND_COUNT, score, recent_speech))
         return id;
     }
     s_mn->clean(s_mn_data);
@@ -452,7 +445,7 @@ esp_err_t aruka_voice_init(void) {
     return ret;
 
   ret = ESP_FAIL;
-  s_mic = bsp_audio_codec_microphone_init();
+  s_mic = aruka_board_codec_create(&s_mic_owner, false);
   if (!s_mic)
     goto fail;
   esp_codec_dev_sample_info_t format = {
@@ -573,7 +566,7 @@ esp_err_t aruka_voice_stop(void) {
     esp_srmodel_deinit(s_models);
   s_models = NULL;
   if (s_mic) {
-    esp_codec_dev_delete(s_mic);
+    aruka_board_codec_destroy(&s_mic_owner);
     s_mic = NULL;
   }
   if (s_feed_lock) {

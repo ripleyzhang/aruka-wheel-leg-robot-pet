@@ -64,52 +64,50 @@ int main(void) {
   event(ARUKA_EVENT_VOICE_LOAD, 1);
   assert(last_operation == ARUKA_API_LOAD && !target.id[0]);
   task_result(ARUKA_API_LOAD, 1, 0);
-  assert(last_clip == ARUKA_CLIP_ASK && s_voice_task_loaded);
-  command(ARUKA_EVENT_REMIND_LATER_REQUESTED, 2);
-  assert(requests == 1 && s_voice_task_loaded && last_clip == ARUKA_CLIP_REMINDER);
+  assert(last_clip == ARUKA_CLIP_ASK && s_voice.task == TASK_ACTIVE);
   command(ARUKA_EVENT_REWARD_CLAIM_REQUESTED, 3);
-  assert(last_operation == ARUKA_API_REDEEM && s_voice_task_loaded);
+  assert(last_operation == ARUKA_API_REDEEM && s_voice.task == TASK_ACTIVE);
   present_voice_result((aruka_voice_api_result_t){.interaction_id = 3, .operation = ARUKA_API_REDEEM,
       .outcome = ARUKA_API_OK, .title = "Wish", .points_balance = 2});
-  assert(last_clip == ARUKA_CLIP_WISH_GRANTED && s_voice_cursor.sort_order == 0);
+  assert(last_clip == ARUKA_CLIP_WISH_GRANTED && s_voice.cursor.sort_order == 0);
   command(ARUKA_EVENT_PRAISE_RECEIVED, 4);
-  assert(requests == 2 && s_voice_task_loaded && last_clip == ARUKA_CLIP_SATISFIED);
+  assert(requests == 2 && s_voice.task == TASK_ACTIVE && last_clip == ARUKA_CLIP_THANKS);
 
   for (uint32_t round = 5; round < 30; ++round) {
     command(ARUKA_EVENT_NEXT_TASK_REQUESTED, round);
     assert(last_operation == ARUKA_API_NEXT && target.sort_order == (int)round - 5);
     task_result(ARUKA_API_NEXT, round, (int)round - 4);
   }
-  aruka_voice_cursor_t cursor_before_grant = s_voice_cursor;
+  aruka_voice_cursor_t cursor_before_grant = s_voice.cursor;
   present_voice_result((aruka_voice_api_result_t){.operation = ARUKA_API_REDEEM,
       .outcome = ARUKA_API_UNCONFIRMED, .interaction_id = 29});
-  assert(s_voice_task_loaded && strcmp(s_voice_cursor.id, cursor_before_grant.id) == 0 &&
-         s_voice_cursor.sort_order == cursor_before_grant.sort_order);
+  assert(s_voice.task == TASK_ACTIVE && strcmp(s_voice.cursor.id, cursor_before_grant.id) == 0 &&
+         s_voice.cursor.sort_order == cursor_before_grant.sort_order);
   command(ARUKA_EVENT_TASK_COMPLETION_REQUESTED, 30);
   assert(last_operation == ARUKA_API_COMPLETE && target.sort_order == 25 && strcmp(target.id, cursor_before_grant.id) == 0);
   unsigned before = requests;
   event(ARUKA_EVENT_TASK_COMPLETION_REQUESTED, 30);
   assert(requests == before);
   task_result(ARUKA_API_COMPLETE, 30, 25);
-  assert(requests == before && !s_voice_task_loaded && s_voice_cursor.sort_order == 25);
+  assert(requests == before && s_voice.task != TASK_ACTIVE && s_voice.cursor.sort_order == 25);
   command(ARUKA_EVENT_TASK_COMPLETION_REQUESTED, 31);
   assert(strcmp(notice, "No active task") == 0 && requests == before);
 
   command(ARUKA_EVENT_NEXT_TASK_REQUESTED, 32);
   present_voice_result((aruka_voice_api_result_t){.operation = ARUKA_API_NEXT,
       .outcome = ARUKA_API_NO_TASK, .interaction_id = 32});
-  assert(strcmp(notice, "No more tasks") == 0 && !s_voice_task_loaded);
+  assert(strcmp(notice, "No more tasks") == 0 && s_voice.task != TASK_ACTIVE);
   command(ARUKA_EVENT_NEXT_TASK_REQUESTED, 33);
-  assert(requests == before + 1);
+  assert(requests == before + 1 && s_voice.task == TASK_END);
   assert(aruka_behavior_end_voice_session(33) == ESP_OK);
   task_result(ARUKA_API_NEXT, 32, 99);
-  assert(!s_voice_task_loaded && s_voice_cursor.sort_order == 25);
+  assert(s_voice.task != TASK_ACTIVE && s_voice.cursor.sort_order == 25);
   event(ARUKA_EVENT_VOICE_LOAD, 34);
-  assert(!target.id[0] && !s_voice_end_of_list);
+  assert(!target.id[0] && s_voice.task != TASK_END);
   present_voice_result((aruka_voice_api_result_t){.operation = ARUKA_API_LOAD,
       .outcome = ARUKA_API_NO_TASK, .interaction_id = 34});
   assert(strcmp(notice, "No pending tasks") == 0);
   command(ARUKA_EVENT_REWARD_CLAIM_REQUESTED, 35);
   assert(last_operation == ARUKA_API_REDEEM);
-  puts("Voice Behavior tests passed (25 next rounds, five commands, duplicate and stale events).");
+  puts("Voice Behavior tests passed (25 next rounds, four commands, duplicate and stale events).");
 }

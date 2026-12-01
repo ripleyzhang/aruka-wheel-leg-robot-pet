@@ -8,6 +8,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mode_manager/mode_manager.h"
@@ -20,7 +21,7 @@ static const char * TAG = "ARUKA_VOICE_API";
 enum { EMPTY, WRITING, REQUESTED, EXECUTING, READY, READING };
 static int s_slot;
 static aruka_voice_api_result_t s_result;
-/* Retained across Voice sessions, but not across reboot. */
+/* Worker copy of the durable pending wish operation. */
 static char s_redemption_id[37];
 
 static bool claim_slot(int from, int to) {
@@ -201,9 +202,9 @@ static cJSON * request(aruka_http_response_t * response,
 static int category_rank(const char * category) {
   if (!strcmp(category, "coursework"))
     return 0;
-  if (!strcmp(category, "work"))
-    return 1;
   if (!strcmp(category, "daily_life"))
+    return 1;
+  if (!strcmp(category, "work"))
     return 2;
   return -1;
 }
@@ -352,10 +353,27 @@ static void new_redemption_id(void) {
 }
 
 static void redeem(aruka_http_response_t * response) {
-  if (s_redemption_id[0])
-    s_result.outcome = ARUKA_API_UNCONFIRMED;
-  else
+  // Store the operation before sending it. A later explicit GRANT WISH
+  // reconciles this receipt after a timeout, session exit or reboot.
+  nvs_handle_t journal;
+  if (nvs_open("aruka_voice", NVS_READWRITE, &journal) != ESP_OK) return;
+  size_t length = sizeof(s_redemption_id);
+  esp_err_t err = nvs_get_str(journal, "wish_operation", s_redemption_id, &length);
+  if (err == ESP_ERR_NVS_NOT_FOUND) {
     new_redemption_id();
+    err = nvs_set_str(journal, "wish_operation", s_redemption_id);
+    if (err == ESP_OK) err = nvs_commit(journal);
+  } else if (err == ESP_OK && valid_id(s_redemption_id)) {
+    s_result.outcome = ARUKA_API_UNCONFIRMED;
+  } else {
+    err = ESP_FAIL;
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Wish operation journal unavailable: %s", esp_err_to_name(err));
+    s_redemption_id[0] = '\0';
+    nvs_close(journal);
+    return;
+  }
   char body[64];
   snprintf(body, sizeof(body), "{\"operation_id\":\"%s\"}", s_redemption_id);
   cJSON * root =
@@ -371,8 +389,14 @@ static void redeem(aruka_http_response_t * response) {
     }
     cJSON_Delete(root);
   }
-  if (s_result.outcome != ARUKA_API_UNCONFIRMED)
-    s_redemption_id[0] = '\0';
+  if (s_result.outcome == ARUKA_API_OK || s_result.outcome == ARUKA_API_NO_WISH ||
+      s_result.outcome == ARUKA_API_REDEEM_NOT_READY) {
+    err = nvs_erase_key(journal, "wish_operation");
+    if (err == ESP_OK) err = nvs_commit(journal);
+    if (err == ESP_OK) s_redemption_id[0] = '\0';
+    else ESP_LOGE(TAG, "Wish journal cleanup failed: %s", esp_err_to_name(err));
+  }
+  nvs_close(journal);
 }
 
 bool aruka_voice_api_service(aruka_http_response_t * response) {

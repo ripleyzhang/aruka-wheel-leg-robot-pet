@@ -17,7 +17,7 @@ static QueueHandle_t s_events;
 static uint32_t s_pending_events;
 static uint32_t s_ended_interaction;
 static uint32_t s_audio_serial;
-static uint32_t s_satisfied_token;
+static uint32_t s_wish_feedback_token;
 
 typedef enum { TASK_NONE, TASK_ACTIVE, TASK_END, TASK_UNCONFIRMED } task_state_t;
 static struct {
@@ -30,7 +30,7 @@ static struct {
 
 static void reset_voice(void) {
   memset(&s_voice, 0, sizeof(s_voice));
-  s_satisfied_token = 0;
+  s_wish_feedback_token = 0;
 }
 
 static void refresh_face(void) {
@@ -46,9 +46,9 @@ static void speak(aruka_audio_clip_t clip) {
   if (++s_audio_serial == 0)
     ++s_audio_serial;
   esp_err_t err = aruka_audio_play_sequence(&clip, 1, s_audio_serial);
-  if (clip == ARUKA_CLIP_SATISFIED) {
+  if (clip == ARUKA_CLIP_WISH_GRANTED) {
     if (err == ESP_OK)
-      s_satisfied_token = s_audio_serial;
+      s_wish_feedback_token = s_audio_serial;
     else {
       s_voice.wish_granted = false;
       refresh_face();
@@ -60,10 +60,10 @@ static void speak(aruka_audio_clip_t clip) {
 
 static void poll_audio(void) {
   aruka_audio_result_t result;
-  if (!aruka_audio_take_result(&result) || !s_satisfied_token ||
-      result.token != s_satisfied_token)
+  if (!aruka_audio_take_result(&result) || !s_wish_feedback_token ||
+      result.token != s_wish_feedback_token)
     return;
-  s_satisfied_token = 0;
+  s_wish_feedback_token = 0;
   s_voice.wish_granted = false;
   if (aruka_mode_manager_state() == ARUKA_MODE_VOICE_ACTIVE)
     refresh_face();
@@ -125,19 +125,12 @@ static void submit_voice_intent(aruka_event_t event) {
       operation = ARUKA_API_NEXT;
       cursor = &s_voice.cursor;
       break;
-    case ARUKA_EVENT_REMIND_LATER_REQUESTED:
-      aruka_expression_show_voice_message("Okay, later");
-      speak(ARUKA_CLIP_REMINDER);
-      return;
     case ARUKA_EVENT_REWARD_CLAIM_REQUESTED:
       operation = ARUKA_API_REDEEM;
       break;
     case ARUKA_EVENT_PRAISE_RECEIVED:
       aruka_expression_show_voice_message("Thanks");
-      if (s_voice.wish_granted)
-        speak(ARUKA_CLIP_SATISFIED);
-      else
-        speak(ARUKA_CLIP_THANKS);
+      speak(ARUKA_CLIP_THANKS);
       return;
     default:
       return;
@@ -151,6 +144,8 @@ static void submit_voice_intent(aruka_event_t event) {
            s_voice.cursor.id,
            (long)s_voice.cursor.sort_order);
   bool submitted = aruka_voice_api_submit(operation, event.interaction_id, cursor);
+  if (submitted && operation == ARUKA_API_REDEEM)
+    (void)aruka_set_face(ARUKA_FACE_PERSONA_NANIKA, ARUKA_FACE_WISH_READY);
   aruka_expression_show_voice_message(
       submitted ? operation == ARUKA_API_LOAD ? "Loading tasks..." : "Processing..."
                 : "Still finishing previous request");
@@ -163,6 +158,10 @@ static void present_voice_result(aruka_voice_api_result_t result) {
     return;
 
   if (result.outcome != ARUKA_API_OK) {
+    if (result.operation == ARUKA_API_REDEEM) {
+      s_voice.wish_granted = false;
+      refresh_face();
+    }
     const char * message = "Device API unavailable";
     switch (result.outcome) {
       case ARUKA_API_NO_TASK:

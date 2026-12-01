@@ -15,7 +15,7 @@ import { RewardQuadrant } from "@/components/rewards/reward-quadrant";
 
 type Sort="manual"|"due_date"|"scheduled_date"|"reward_points";
 type Filter="pending"|"completed"|"all";
-const categories=[{id:"coursework",title:"Coursework",Icon:BookOpen,color:"var(--coursework)"},{id:"work",title:"Work",Icon:BriefcaseBusiness,color:"var(--work)"},{id:"daily_life",title:"Daily Life",Icon:House,color:"var(--daily-life)"}] as const;
+const categories=[{id:"coursework",title:"Coursework",Icon:BookOpen,color:"var(--coursework)"},{id:"daily_life",title:"Daily Life",Icon:House,color:"var(--daily-life)"},{id:"work",title:"Work",Icon:BriefcaseBusiness,color:"var(--work)"}] as const;
 const order=(tasks:Task[])=>[...tasks].sort((a,b)=>a.sort_order-b.sort_order||a.id.localeCompare(b.id));
 function sorted(tasks:Task[],sort:Sort){return [...tasks].sort((a,b)=>sort==="manual"?a.sort_order-b.sort_order||a.id.localeCompare(b.id):sort==="reward_points"?b.reward_points-a.reward_points||a.sort_order-b.sort_order:(a[sort]??"9999").localeCompare(b[sort]??"9999")||a.sort_order-b.sort_order);}
 function TaskCard({task,tasks,manual,busy,onEdit,onMove,onAction}:{task:Task;tasks:Task[];manual:boolean;busy:boolean;onEdit:(task:Task)=>void;onMove:(id:string,category:TaskCategory,before?:string)=>void;onAction:(action:"start"|"complete"|"delete",id:string)=>void}){

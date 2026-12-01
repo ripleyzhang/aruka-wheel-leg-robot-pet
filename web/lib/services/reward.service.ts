@@ -41,3 +41,14 @@ export async function listTransactions(limit:number,offset:number):Promise<{item
   const rows=data as unknown as Array<{id:string;transaction_type:PointsTransaction["transaction_type"];amount:number;task_id:string|null;reward_id:string|null;created_at:string;tasks:{title:string}|null;rewards:{title:string}|null}>;
   return {items:rows.slice(0,limit).map(r=>({id:r.id,transaction_type:r.transaction_type,amount:r.amount,task_id:r.task_id,reward_id:r.reward_id,created_at:r.created_at,task_title:r.tasks?.title??null,reward_title:r.rewards?.title??null})),limit,offset,has_more:rows.length>limit};
 }
+
+export async function reorderRewards(expectedIds: string[], orderedIds: string[]) {
+  const { error } = await getDatabase().rpc("reorder_rewards", {
+    p_expected_ids: expectedIds,
+    p_ordered_ids: orderedIds,
+  });
+  if (error?.code === "40001")
+    throw new AppError("ORDER_CONFLICT", "Reward order changed. Refresh and retry.", 409);
+  if (error) dbError(error);
+  return { reordered: true };
+}

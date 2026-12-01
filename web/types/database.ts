@@ -513,6 +513,7 @@ export type Database = {
         Args: { p_device_id: string; p_operation_id: string }
         Returns: Json
       }
+      reorder_rewards: { Args: { p_expected_ids: string[]; p_ordered_ids: string[] }; Returns: boolean }
       redeem_reward: { Args: { reward_id: string }; Returns: Json }
       redeem_reward_with_feedback: {
         Args: { p_reward_id: string }

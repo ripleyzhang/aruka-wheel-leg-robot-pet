@@ -1,6 +1,15 @@
 // Real WAV parser and request queue, no audio hardware or speech synthesis.
 #include <assert.h>
 #include <stdio.h>
+#include "audio/board_codec.h"
+esp_codec_dev_handle_t aruka_board_codec_create(aruka_board_codec_t *owner, bool speaker) {
+    assert(speaker && !owner->device);
+    return owner->device = owner;
+}
+void aruka_board_codec_destroy(aruka_board_codec_t *owner) {
+    assert(owner->device);
+    *owner = (aruka_board_codec_t){0};
+}
 void aruka_log_memory(const char *label) { (void)label; }
 #include "../../main/audio/audio_player.c"
 static void u16(uint8_t *p, unsigned n) {p[0]=n;p[1]=n>>8;}

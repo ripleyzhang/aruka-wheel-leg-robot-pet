@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+typedef struct audio_codec_if audio_codec_if_t;
 typedef void *esp_codec_dev_handle_t;
 typedef struct {uint32_t sample_rate; int channel; int bits_per_sample;} esp_codec_dev_sample_info_t;
 static int test_codec_error;

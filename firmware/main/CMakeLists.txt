@@ -43,6 +43,7 @@ idf_component_register(SRCS "firmware.c"
     "expression/expression.c"
     "voice/voice.c"
     "audio/audio_player.c"
+    "audio/board_codec.c"
     "behavior/behavior.c"
                     EMBED_FILES ${aruka_audio_files}
                     REQUIRES esp_driver_gpio esp_driver_rmt esp_timer esp_wifi esp_event esp_netif nvs_flash esp_http_client mbedtls lwip espressif__cjson

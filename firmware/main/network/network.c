@@ -59,7 +59,7 @@ static volatile bool s_display_ready;
 static void network_diag(const char *label) {
   UBaseType_t high_water = uxTaskGetStackHighWaterMark(NULL);
   ESP_LOGI(TAG, "%s: stack_hwm=%u bytes internal=%u largest=%u dma_largest=%u psram=%u",
-           label, (unsigned)(high_water * sizeof(StackType_t)),
+           label, (unsigned)(high_water),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
@@ -140,6 +140,14 @@ static esp_err_t append_response(esp_http_client_event_t *evt) {
   response->body_len += len;
   response->body[response->body_len] = '\0';
   return ESP_OK;
+}
+
+bool aruka_network_try_reserve_https(void) {
+  return s_http_lock && xSemaphoreTake(s_http_lock, 0) == pdTRUE;
+}
+
+void aruka_network_release_https(void) {
+  xSemaphoreGive(s_http_lock);
 }
 
 esp_err_t aruka_https_request(aruka_http_method_t method, const char *path,

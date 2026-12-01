@@ -379,7 +379,7 @@ esp_err_t aruka_expression_init(void) {
   lv_obj_set_style_text_color(s_mode_status, lv_color_hex(0x7966A1), 0);
   s_voice_button = make_mode_button(s_mode_bar, "Voice", -70, ARUKA_MODE_EVENT_TOUCH_VOICE);
   s_explore_button = make_mode_button(s_mode_bar, "Explore", 70, ARUKA_MODE_EVENT_TOUCH_EXPLORE);
-  s_exit_button = make_mode_button(s_mode_bar, "Exit Voice", 0, ARUKA_MODE_EVENT_TOUCH_VOICE);
+  s_exit_button = make_mode_button(s_mode_bar, "Exit Voice", 0, ARUKA_MODE_EVENT_STOP);
   s_stop_button = make_mode_button(s_mode_bar, "Stop", 0, ARUKA_MODE_EVENT_STOP);
   set_hidden(s_exit_button, true);
   set_hidden(s_stop_button, true);
