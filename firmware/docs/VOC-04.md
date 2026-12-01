@@ -1,5 +1,8 @@
 # VOC-04 implementation and owner verification
 
+> Historical report. The active Voice behavior and acceptance requirements are in [Phase 6E-1-R](../../docs/PHASE_6E_1_R_REPORT.md).
+
+
 VOC-04 retains the existing BSP, microphone format, AFE/WakeNet setup, MultiNet6
 English model, Event Queue, Wish states and EXP-03 rendering. Expression is
 unchanged. Voice reports intents, Behavior owns confirmed task records and

@@ -28,3 +28,13 @@ esp_err_t aruka_mode_manager_start(void);
 esp_err_t aruka_mode_manager_post(aruka_mode_event_t event);
 aruka_mode_state_t aruka_mode_manager_state(void);
 
+
+typedef enum {
+  ARUKA_REMINDER_WAITING = 0,
+  ARUKA_REMINDER_DEFERRED,
+  ARUKA_REMINDER_PLAYED,
+  ARUKA_REMINDER_FAILED,
+} aruka_reminder_result_t;
+
+// One outstanding reminder owned by the serialized worker.
+aruka_reminder_result_t aruka_mode_manager_take_reminder_result(void);

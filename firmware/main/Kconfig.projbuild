@@ -1,16 +1,3 @@
-menu "Aruka VOC-04"
-    config ARUKA_VOC04_LOCAL_SIMULATION
-        bool "Start the offline three-request simulation at startup"
-        default y
-        help
-            Accept user completion requests against local slots, without proof
-            of real task completion. Volatile demo only. Disable for INT-03.
-    config ARUKA_VOC04_COMPLETION_COOLDOWN_MS
-        int "Cooldown after presenting each local Request (milliseconds)"
-        range 500 10000
-        default 1500
-endmenu
-
 menu "Aruka environmental telemetry"
     config ARUKA_DHT11_GPIO
         int "DHT11 data GPIO (-1 disables sensor reads)"

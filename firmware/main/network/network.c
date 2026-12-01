@@ -1,4 +1,5 @@
 #include "network.h"
+#include "voice_api.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -131,8 +132,10 @@ static esp_err_t append_response(esp_http_client_event_t *evt) {
   aruka_http_response_t *response = evt->user_data;
   if (evt->event_id != HTTP_EVENT_ON_DATA || evt->data_len <= 0) return ESP_OK;
   size_t len = (size_t)evt->data_len;
-  if (response->body_len > HTTP_RESPONSE_MAX || len > HTTP_RESPONSE_MAX - response->body_len)
+  if (response->body_len > HTTP_RESPONSE_MAX || len > HTTP_RESPONSE_MAX - response->body_len) {
+    response->body_len = HTTP_RESPONSE_MAX + 1;
     return ESP_ERR_INVALID_SIZE;
+  }
   memcpy(response->body + response->body_len, evt->data, len);
   response->body_len += len;
   response->body[response->body_len] = '\0';
@@ -183,6 +186,7 @@ esp_err_t aruka_https_request(aruka_http_method_t method, const char *path,
     err = esp_http_client_perform(client);
     network_diag(err == ESP_OK ? "after https perform" : "https perform failed");
   }
+  if (response->body_len > HTTP_RESPONSE_MAX) err = ESP_ERR_INVALID_SIZE;
   if (err == ESP_OK) response->status_code = esp_http_client_get_status_code(client);
   esp_http_client_cleanup(client);
   network_diag("after http cleanup");
@@ -190,7 +194,48 @@ esp_err_t aruka_https_request(aruka_http_method_t method, const char *path,
   return err;
 }
 
+static char s_inflight_reminder[37];
+static bool s_failed_reminder_result;
+
+static void send_reminder_result(const char *id, bool played) {
+  char path[96];
+  snprintf(path, sizeof(path), "/api/device/commands/%s/result", id);
+  const char *body = played ? "{\"status\":\"executed\",\"result\":{}}"
+      : "{\"status\":\"failed\",\"result\":{\"reason\":\"playback_failed\"}}";
+  esp_err_t err = aruka_https_request(ARUKA_HTTP_POST, path, body, s_worker_response);
+  ESP_LOGI(TAG, "Reminder playback result sent: %s HTTP=%d", esp_err_to_name(err),
+           s_worker_response->status_code);
+}
+
+static void finish_reminder_playback(void) {
+  if (!s_inflight_reminder[0]) return;
+  aruka_reminder_result_t result = aruka_mode_manager_take_reminder_result();
+  if (result == ARUKA_REMINDER_WAITING) return;
+  if (result == ARUKA_REMINDER_PLAYED || result == ARUKA_REMINDER_FAILED) {
+    strlcpy(s_last_reminder_id, s_inflight_reminder, sizeof(s_last_reminder_id));
+    s_failed_reminder_result = result == ARUKA_REMINDER_FAILED;
+    if (!s_failed_reminder_result) save_last_reminder_id(s_last_reminder_id);
+    send_reminder_result(s_last_reminder_id, !s_failed_reminder_result);
+  }
+  // If Voice beat the reminder to the mode queue, the server keeps it
+  // acknowledged. It must be fetched again and revalidated in IDLE.
+  s_inflight_reminder[0] = '\0';
+}
+
+static bool reminder_acknowledged(const aruka_http_response_t *response, const char *id) {
+  cJSON *root = cJSON_ParseWithLength(response->body, response->body_len);
+  const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+  const cJSON *status = cJSON_GetObjectItemCaseSensitive(data, "status");
+  const cJSON *ack_id = cJSON_GetObjectItemCaseSensitive(data, "id");
+  bool valid = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "success")) &&
+      cJSON_IsString(status) && strcmp(status->valuestring, "acknowledged") == 0 &&
+      cJSON_IsString(ack_id) && strcmp(ack_id->valuestring, id) == 0;
+  cJSON_Delete(root);
+  return valid;
+}
+
 static void poll_reminder_commands(void) {
+  if (s_inflight_reminder[0]) return;
   load_last_reminder_id();
   aruka_http_response_t *response = s_worker_response;
   if (!response) return;
@@ -207,24 +252,22 @@ static void poll_reminder_commands(void) {
     cJSON *id = cJSON_GetObjectItemCaseSensitive(command, "id");
     if (!cJSON_IsString(type) || strcmp(type->valuestring, "TASK_REMINDER") != 0 ||
         !cJSON_IsString(id) || strlen(id->valuestring) != 36) continue;
-    if (strcmp(id->valuestring, s_last_reminder_id) == 0) continue;
+    if (strcmp(id->valuestring, s_last_reminder_id) == 0) {
+      send_reminder_result(id->valuestring, !s_failed_reminder_result);
+      continue;
+    }
+    if (aruka_mode_manager_state() != ARUKA_MODE_IDLE) break;
     char path[96];
     snprintf(path, sizeof(path), "/api/device/commands/%s/ack", id->valuestring);
     err = aruka_https_request(ARUKA_HTTP_POST, path, NULL, response);
-    if (err != ESP_OK || response->status_code < 200 || response->status_code >= 300) continue;
+    if (err != ESP_OK || response->status_code < 200 || response->status_code >= 300 ||
+        !reminder_acknowledged(response, id->valuestring)) continue;
+    if (aruka_mode_manager_state() != ARUKA_MODE_IDLE) break;
     esp_err_t posted = aruka_mode_manager_post(ARUKA_MODE_EVENT_REMINDER);
     if (posted == ESP_OK) {
-      strlcpy(s_last_reminder_id, id->valuestring, sizeof(s_last_reminder_id));
-      save_last_reminder_id(s_last_reminder_id);
+      strlcpy(s_inflight_reminder, id->valuestring, sizeof(s_inflight_reminder));
+      break;
     }
-    snprintf(path, sizeof(path), "/api/device/commands/%s/result", id->valuestring);
-    const char *result = posted == ESP_OK
-        ? "{\"status\":\"executed\",\"result\":{}}"
-        : "{\"status\":\"failed\",\"result\":{\"reason\":\"mode_queue_unavailable\"}}";
-    (void)aruka_https_request(ARUKA_HTTP_POST, path, result, response);
-    ESP_LOGI(TAG, "Reminder command accepted by mode manager (queue=%s)",
-             posted == ESP_OK ? "ok" : "full");
-    if (posted == ESP_OK) break; // process ordered reminders one at a time
   }
   cJSON_Delete(root);
 }
@@ -335,6 +378,7 @@ static void network_worker(void *arg) {
   TickType_t next_probe = 0;
   network_diag("worker start");
   while (true) {
+    if (aruka_voice_api_service(s_worker_response)) continue;
     if (!s_display_ready) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     if (s_state != ARUKA_NET_CONNECTED) {
       static TickType_t first_wait;
@@ -347,8 +391,9 @@ static void network_worker(void *arg) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
-    xEventGroupWaitBits(s_events, WIFI_READY_BIT | NETWORK_WORKER_ENABLED_BIT,
-                        pdFALSE, pdTRUE, portMAX_DELAY);
+    const EventBits_t ready = WIFI_READY_BIT | NETWORK_WORKER_ENABLED_BIT;
+    if ((xEventGroupWaitBits(s_events, ready, pdFALSE, pdTRUE, pdMS_TO_TICKS(100)) & ready) != ready)
+      continue;
     if (!aruka_network_time_is_synchronized()) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
@@ -366,9 +411,15 @@ static void network_worker(void *arg) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
-    service_telemetry(&telemetry);
+    aruka_mode_state_t mode = aruka_mode_manager_state();
+    if (mode == ARUKA_MODE_ACTIVATING || mode == ARUKA_MODE_RELEASING) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    finish_reminder_playback();
     TickType_t now = xTaskGetTickCount();
-    if (now >= next_command_poll) {
+    if (aruka_mode_manager_state() == ARUKA_MODE_IDLE &&
+        (int32_t)(now - next_command_poll) >= 0) {
       poll_reminder_commands();
       next_command_poll = xTaskGetTickCount() + pdMS_TO_TICKS(60000);
     }
@@ -386,7 +437,8 @@ static void network_worker(void *arg) {
         next_probe = xTaskGetTickCount() + pdMS_TO_TICKS(delay * 1000);
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(250));
+    if (!aruka_voice_api_pending()) service_telemetry(&telemetry);
+    vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
 

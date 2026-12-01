@@ -1,5 +1,8 @@
 # Phase 6A-R — Memory-Aware Mode Lifecycle
 
+> Historical report. The active Voice behavior and acceptance requirements are in [Phase 6E-1-R](../../docs/PHASE_6E_1_R_REPORT.md).
+
+
 ## Implemented
 
 - Boot stays lightweight: networking, display/touch, behavior event queue, and

@@ -36,6 +36,7 @@ endif()
 
 idf_component_register(SRCS "firmware.c"
     "network/network.c"
+    "network/voice_api.c"
     "sensor/dht11.c"
     "mode_manager/mode_manager.c"
     "system/diagnostics.c"

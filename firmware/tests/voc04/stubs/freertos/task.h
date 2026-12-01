@@ -1,5 +1,6 @@
 #pragma once
 #include "FreeRTOS.h"
+typedef void *TaskHandle_t;
 static inline TickType_t xTaskGetTickCount(void) {return test_ticks;}
 static inline void vTaskDelay(TickType_t delay) {test_ticks += delay;}
 static inline void vTaskDelete(void *task) {(void)task;}

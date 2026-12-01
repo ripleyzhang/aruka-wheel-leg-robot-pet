@@ -1,7 +1,8 @@
 // Real WAV parser and request queue, no audio hardware or speech synthesis.
 #include <assert.h>
 #include <stdio.h>
-#include "../../main/voice/audio/audio_player.c"
+void aruka_log_memory(const char *label) { (void)label; }
+#include "../../main/audio/audio_player.c"
 static void u16(uint8_t *p, unsigned n) {p[0]=n;p[1]=n>>8;}
 static void u32(uint8_t *p, unsigned n) {p[0]=n;p[1]=n>>8;p[2]=n>>16;p[3]=n>>24;}
 int main(void) {
@@ -21,29 +22,29 @@ int main(void) {
     assert(aruka_audio_player_init()==ESP_OK);
     assert(aruka_audio_play(ARUKA_CLIP_COUNT)==ESP_ERR_INVALID_ARG);
     assert(aruka_audio_play_sequence(NULL,1,7)==ESP_ERR_INVALID_ARG);
-    aruka_audio_clip_t clips[]={ARUKA_CLIP_THANKS,ARUKA_CLIP_NEXT};
-    assert(aruka_audio_play_sequence(clips,2,7)==ESP_OK && aruka_audio_is_busy());
-    assert(aruka_audio_play(ARUKA_CLIP_ASK)==ESP_OK);
-    assert(aruka_audio_play(ARUKA_CLIP_REPEAT)==ESP_ERR_TIMEOUT); // bounded queue
-    assert(s_pending==2);
-    playback_task(NULL); // fake queue is finite, fake delay advances clock
+#ifdef TEST_WITH_ASSET
+#ifdef TEST_WRITE_FAILURE
+    test_codec_error = 9;
+    esp_err_t expected = ESP_FAIL;
+#else
+    esp_err_t expected = ESP_OK;
+#endif
+    aruka_audio_clip_t clip = ARUKA_CLIP_ASK;
+#else
+    esp_err_t expected = ESP_ERR_NOT_FOUND;
+    aruka_audio_clip_t clip = ARUKA_CLIP_THANKS;
+#endif
+    assert(aruka_audio_play_sequence(&clip, 1, 7) == ESP_OK && aruka_audio_is_busy());
+    assert(aruka_audio_play(ARUKA_CLIP_REPEAT) == ESP_ERR_INVALID_STATE);
+    playback_task(NULL);
     assert(!aruka_audio_is_busy());
     aruka_audio_result_t result;
-    assert(aruka_audio_take_result(&result) && result.token==7 && result.status==ESP_ERR_NOT_FOUND);
+    assert(aruka_audio_take_result(&result) && result.token == 7 && result.status == expected);
     assert(!aruka_audio_take_result(&result));
 #ifdef TEST_WITH_ASSET
-    assert(test_codec_bytes==4 && test_first_sample==1); // no RIFF header sent
-    test_codec_error=9;
-    assert(aruka_audio_play_sequence(clips,1,8)==ESP_OK); // missing still recovers
-    playback_task(NULL);
-    assert(aruka_audio_take_result(&result) && result.status==ESP_ERR_NOT_FOUND);
-    aruka_audio_clip_t fixture=ARUKA_CLIP_ASK;
-    assert(aruka_audio_play_sequence(&fixture,1,9)==ESP_OK);
-    playback_task(NULL);
-    assert(aruka_audio_take_result(&result) && result.token==9 && result.status==ESP_FAIL);
-    assert(!aruka_audio_is_busy() && test_codec_bytes==8);
+    assert(test_codec_bytes == 4 && test_first_sample == 1);
 #else
-    assert(test_codec_bytes==0);
+    assert(test_codec_bytes == 0);
 #endif
-    puts("VOC-04 Audio: WAV validation, padded chunks, truncation, missing assets, bounded queue and busy recovery passed");
+    puts("Audio: WAV validation, bounded playback and completion passed.");
 }

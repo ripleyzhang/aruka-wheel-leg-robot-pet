@@ -21,6 +21,7 @@ static lv_obj_t * s_mouth = NULL;
 static lv_obj_t * s_label = NULL;
 static lv_obj_t *s_mode_bar;
 static lv_obj_t *s_mode_status;
+static aruka_expression_ui_state_t s_ui_state;
 static lv_obj_t *s_voice_button;
 static lv_obj_t *s_explore_button;
 static lv_obj_t *s_exit_button;
@@ -79,6 +80,7 @@ static void set_hidden(lv_obj_t *obj, bool hidden) {
 static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *notice) {
   if (!s_initialized || !s_mode_bar) return ESP_ERR_INVALID_STATE;
   if (!bsp_display_lock(1000)) return ESP_ERR_TIMEOUT;
+  s_ui_state = state;
   bool idle = state == ARUKA_UI_IDLE;
   bool voice = state == ARUKA_UI_VOICE_ACTIVE;
   bool vision = state == ARUKA_UI_VISION_ACTIVE;
@@ -107,6 +109,12 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
 esp_err_t aruka_expression_set_mode_ui(aruka_expression_ui_state_t state) {
   if (state < ARUKA_UI_BOOT || state > ARUKA_UI_RELEASING) return ESP_ERR_INVALID_ARG;
   return update_mode_ui(state, NULL);
+}
+
+void aruka_expression_show_voice_message(const char *message) {
+  if (!message || !s_initialized || !bsp_display_lock(1000)) return;
+  if (s_ui_state == ARUKA_UI_VOICE_ACTIVE) lv_label_set_text(s_mode_status, message);
+  bsp_display_unlock();
 }
 
 esp_err_t aruka_expression_show_idle_message(const char *message) {
@@ -363,11 +371,14 @@ esp_err_t aruka_expression_init(void) {
   lv_obj_align(s_mode_bar, LV_ALIGN_BOTTOM_MID, 0, 0);
   lv_obj_set_style_bg_opa(s_mode_bar, LV_OPA_TRANSP, 0);
   s_mode_status = lv_label_create(s_mode_bar);
+  lv_obj_set_width(s_mode_status, lv_pct(95));
+  lv_label_set_long_mode(s_mode_status, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_style_text_align(s_mode_status, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_align(s_mode_status, LV_ALIGN_TOP_MID, 0, 3);
   lv_obj_set_style_text_color(s_mode_status, lv_color_hex(0x7966A1), 0);
   s_voice_button = make_mode_button(s_mode_bar, "Voice", -70, ARUKA_MODE_EVENT_TOUCH_VOICE);
   s_explore_button = make_mode_button(s_mode_bar, "Explore", 70, ARUKA_MODE_EVENT_TOUCH_EXPLORE);
-  s_exit_button = make_mode_button(s_mode_bar, "Exit", 0, ARUKA_MODE_EVENT_STOP);
+  s_exit_button = make_mode_button(s_mode_bar, "Exit Voice", 0, ARUKA_MODE_EVENT_TOUCH_VOICE);
   s_stop_button = make_mode_button(s_mode_bar, "Stop", 0, ARUKA_MODE_EVENT_STOP);
   set_hidden(s_exit_button, true);
   set_hidden(s_stop_button, true);

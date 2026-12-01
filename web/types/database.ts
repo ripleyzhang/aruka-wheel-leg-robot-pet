@@ -216,6 +216,20 @@ export type Database = {
           },
         ]
       }
+      voice_redemption_requests: {
+        Row: { device_id: string; operation_id: string; response: Json }
+        Insert: { device_id: string; operation_id: string; response: Json }
+        Update: { device_id?: string; operation_id?: string; response?: Json }
+        Relationships: [
+          {
+            foreignKeyName: "voice_redemption_requests_device_id_fkey"
+            columns: ["device_id"]
+            isOneToOne: false
+            referencedRelation: "robot_devices"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       robot_telemetry: {
         Row: {
           device_id: string
@@ -494,6 +508,14 @@ export type Database = {
           isOneToOne: false
           isSetofReturn: true
         }
+      }
+      voice_next_task: {
+        Args: { p_category: Database["public"]["Enums"]["task_category"] | null; p_sort_order: number | null; p_id: string | null }
+        Returns: Json
+      }
+      voice_redeem_first: {
+        Args: { p_device_id: string; p_operation_id: string }
+        Returns: Json
       }
       redeem_reward: { Args: { reward_id: string }; Returns: Json }
       redeem_reward_with_feedback: {
