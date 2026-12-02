@@ -138,8 +138,14 @@ static esp_err_t activate_voice(void) {
   return ESP_OK;
 }
 
+static time_t s_reminder_deadline;
+
+void aruka_mode_manager_set_reminder_deadline(time_t deadline) {
+  s_reminder_deadline = deadline;
+}
+
 static void play_reminder(void) {
-  if (s_state != ARUKA_MODE_IDLE) {
+  if (s_state != ARUKA_MODE_IDLE || time(NULL) >= s_reminder_deadline) {
     __atomic_store_n(&s_reminder_result, ARUKA_REMINDER_DEFERRED, __ATOMIC_RELEASE);
     return;
   }
@@ -155,7 +161,8 @@ static void play_reminder(void) {
   aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : "Task reminder");
   s_mode_started = xTaskGetTickCount();
   if (++s_audio_token == 0) ++s_audio_token;
-  esp_err_t err = aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token);
+  esp_err_t err = time(NULL) < s_reminder_deadline
+      ? aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token) : ESP_ERR_TIMEOUT;
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Reminder audio could not start: %s", esp_err_to_name(err));
     process_event(ARUKA_MODE_EVENT_AUDIO_FAILED);

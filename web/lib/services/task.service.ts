@@ -51,13 +51,27 @@ export async function getTask(id:string):Promise<Task> {
   if(error)dbError(error); if(!data)throw new AppError("NOT_FOUND","Task not found.",404);
   return map(data as Row);
 }
+function isFullHour(value:string) {
+  return Date.parse(value) % 3600000 === 0;
+}
+
+function requireFullHour() {
+  throw new AppError("INVALID_REMINDER_TIME","Choose a full hour in Eastern time.",400);
+}
+
 export async function createTask(input:TaskInput):Promise<Task> {
+  if(input.reminder_time && !isFullHour(input.reminder_time)) requireFullHour();
   // Generated RPC types mark nullable SQL arguments as string; PostgreSQL accepts null here.
   const args={p_title:input.title,p_category:input.category,p_due_date:input.due_date??null,p_scheduled_date:input.scheduled_date??null,p_reward_points:input.reward_points,p_reminder_time:input.reminder_time??null} as unknown as Database["public"]["Functions"]["create_task"]["Args"];
   const {data,error}=await getDatabase().rpc("create_task",args);if(error)dbError(error);
   return rowResult(data);
 }
 export async function updateTask(id:string,input:TaskUpdate):Promise<Task> {
+  if(input.reminder_time && !isFullHour(input.reminder_time)){
+    const {data,error}=await getDatabase().from("tasks").select("reminder_time").eq("id",id).maybeSingle();
+    if(error)dbError(error);
+    if(!data?.reminder_time || Date.parse(data.reminder_time)!==Date.parse(input.reminder_time)) requireFullHour();
+  }
   const args={p_id:id,p_title:input.title,p_category:input.category,p_due_date:input.due_date,p_scheduled_date:input.scheduled_date,p_reward_points:input.reward_points,p_reminder_time:input.reminder_time} as unknown as Database["public"]["Functions"]["update_task"]["Args"];
   const {data,error}=await getDatabase().rpc("update_task",args);if(error)dbError(error);
   return rowResult(data);

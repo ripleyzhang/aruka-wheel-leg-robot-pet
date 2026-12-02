@@ -595,7 +595,6 @@ CONFIG_PARTITION_TABLE_MD5=y
 # Aruka environmental telemetry
 #
 CONFIG_ARUKA_DHT11_GPIO=21
-CONFIG_ARUKA_TELEMETRY_INTERVAL_SECONDS=3600
 # end of Aruka environmental telemetry
 
 #

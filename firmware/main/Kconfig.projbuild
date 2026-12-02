@@ -9,8 +9,12 @@ menu "Aruka environmental telemetry"
             when their pins are free and external JTAG is not in use.
             Other values are treated as unavailable. Use a 3.3 V pull-up.
 
-    config ARUKA_TELEMETRY_INTERVAL_SECONDS
-        int "Telemetry interval in seconds"
-        range 10 86400
-        default 3600
+    config ARUKA_TELEMETRY_TEST_RUN
+        int "30-second telemetry test run ID (0 disables)"
+        range 0 9999
+        default 0
+        help
+            A nonzero ID enables up to 30 groups at 30-second UTC boundaries.
+            Use a test backend and a new ID for each run. Progress survives
+            reboot and is isolated from the normal hourly journal.
 endmenu

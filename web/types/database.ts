@@ -102,6 +102,7 @@ export type Database = {
           expires_at: string | null
           id: string
           idempotency_key: string | null
+          playback_granted_at: string | null
           payload: Json
           result: Json | null
           status: Database["public"]["Enums"]["robot_command_status"]
@@ -115,6 +116,7 @@ export type Database = {
           expires_at?: string | null
           id?: string
           idempotency_key?: string | null
+          playback_granted_at?: string | null
           payload?: Json
           result?: Json | null
           status?: Database["public"]["Enums"]["robot_command_status"]
@@ -128,6 +130,7 @@ export type Database = {
           expires_at?: string | null
           id?: string
           idempotency_key?: string | null
+          playback_granted_at?: string | null
           payload?: Json
           result?: Json | null
           status?: Database["public"]["Enums"]["robot_command_status"]
@@ -487,6 +490,7 @@ export type Database = {
         }
       }
       get_points_balance: { Args: never; Returns: number }
+      grant_reminder_playback: { Args: { p_device_id: string; p_command_id: string }; Returns: boolean }
       materialize_due_reminders: {
         Args: { p_device_id: string }
         Returns: {

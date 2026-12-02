@@ -55,10 +55,10 @@ static esp_err_t decode(const rmt_symbol_word_t *symbols, size_t count,
     return ESP_ERR_INVALID_CRC;
   unsigned humidity = bytes[0] * 10 + bytes[1];
   int temperature = (bytes[2] & 0x7f) * 10 + bytes[3];
-  if (bytes[1] > 9 || bytes[3] > 9 || humidity > 1000 || temperature > 850)
+  if (bytes[1] > 9 || bytes[3] > 9 || humidity < 200 || humidity > 900 || temperature > 500)
     return ESP_ERR_INVALID_RESPONSE;
   if (bytes[2] & 0x80) temperature = -temperature;
-  if (temperature < -400) return ESP_ERR_INVALID_RESPONSE;
+  if (temperature < 0) return ESP_ERR_INVALID_RESPONSE;
   *sample = (aruka_dht11_sample_t){temperature, humidity};
   return ESP_OK;
 }

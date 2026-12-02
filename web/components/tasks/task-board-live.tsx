@@ -1,4 +1,5 @@
 "use client";
+import { easternReminderInput } from "@/lib/reminder-time";
 import { useState } from "react";
 import { format } from "date-fns";
 import { DndContext,PointerSensor,KeyboardSensor,useSensor,useSensors,useDroppable,type DragEndEvent } from "@dnd-kit/core";
@@ -6,7 +7,7 @@ import { SortableContext,useSortable,sortableKeyboardCoordinates,verticalListSor
 import { CSS } from "@dnd-kit/utilities";
 import { BookOpen,BriefcaseBusiness,House,CalendarDays,Clock3,GripVertical,Play,Check,Plus,Pencil,Trash2,ArrowUp,ArrowDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { dateTime,shortDate } from "@/lib/format";
+import { shortDate } from "@/lib/format";
 import { useTasks,useTaskActions } from "@/hooks/use-tasks";
 import { usePointsBalance } from "@/hooks/use-points-balance";
 import type { Task,TaskCategory } from "@/types/domain";
@@ -27,7 +28,7 @@ function TaskCard({task,tasks,manual,busy,onEdit,onMove,onAction}:{task:Task;tas
       <div className="min-w-0 flex-1"><p className={`break-words text-sm font-medium ${task.status==="completed"?"text-muted-foreground line-through":""}`}>{task.title}</p><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
         {task.due_date&&<span className={overdue?"text-[#a46548]":""}>Due {shortDate(task.due_date)}{overdue&&" · overdue"}</span>}
         {task.scheduled_date&&<span><CalendarDays size={12} className="mr-1 inline"/>Scheduled {shortDate(task.scheduled_date)}</span>}
-        {task.reminder_time&&<span><Clock3 size={12} className="mr-1 inline"/>Reminder {dateTime(task.reminder_time)}</span>}
+        {task.reminder_time&&<span><Clock3 size={12} className="mr-1 inline"/>Reminder {easternReminderInput(task.reminder_time).replace("T"," ")} ET</span>}
         <span className="font-medium">+{task.reward_points} pts</span>{task.status==="in_progress"&&<span className="text-[#725878]">In progress</span>}
       </div></div>{manual&&<button type="button" aria-label={`Drag ${task.title}`} className="cursor-grab touch-none rounded p-1 text-muted-foreground" {...attributes} {...listeners}><GripVertical size={16}/></button>}</div>
     <div className="mt-3 flex flex-wrap items-center gap-1 pl-6">

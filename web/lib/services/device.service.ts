@@ -5,6 +5,11 @@ import type { DeviceEventInput,TelemetryInput } from "@/lib/device/validation";
 import type { RobotEvent,RobotTelemetry } from "@/types/domain";
 import type { Json } from "@/types/database";
 
+function validDht11(temperature: number|null, humidity: number|null) {
+  return temperature!=null && temperature>=0 && temperature<=50 &&
+    humidity!=null && humidity>=20 && humidity<=90;
+}
+
 export async function saveTelemetry(deviceId:string,input:TelemetryInput){
   const {data,error}=await getDatabase().from("robot_telemetry").upsert({device_id:deviceId,recorded_at:input.recorded_at,
     temperature_c:input.temperature_c,humidity_percent:input.humidity_percent,distance_mm:input.distance_mm,wifi_ip:input.wifi_ip},
@@ -17,15 +22,18 @@ export async function saveEvents(deviceId:string,events:DeviceEventInput[]){
   const {data,error}=await getDatabase().from("robot_events").upsert(rows,{onConflict:"device_id,client_event_id",ignoreDuplicates:true}).select("id");
   if(error)dbError(error);return {accepted:data?.length??0,duplicates:events.length-(data?.length??0)};
 }
-export async function deviceCommands(deviceId:string){
+export async function deviceCommands(deviceId:string, remindersOnly = false){
   const db=getDatabase();
   const {error:materializeError}=await db.rpc("materialize_due_reminders",{p_device_id:deviceId});if(materializeError)dbError(materializeError);
   const {data:expired,error:expireError}=await db.from("robot_commands").update({status:"expired"}).eq("device_id",deviceId)
-    .in("status",["pending","acknowledged"]).not("expires_at","is",null).lt("expires_at",new Date().toISOString()).select("id");
+    .in("status",["pending","acknowledged"]).is("playback_granted_at",null).not("expires_at","is",null).lt("expires_at",new Date().toISOString()).select("id");
   if(expireError)dbError(expireError);
   if(expired?.length){const ids=expired.map(row=>row.id);const {error:reminderError}=await db.from("task_reminders").update({status:"expired"}).in("command_id",ids).eq("status","dispatched");if(reminderError)dbError(reminderError);}
-  const {data,error}=await db.from("robot_commands").select("id,command_type,payload,status,created_at,expires_at")
-    .eq("device_id",deviceId).in("status",["pending","acknowledged"]).order("created_at").limit(100);
+  const query=db.from("robot_commands").select("id,command_type,payload,status,created_at,expires_at")
+    .eq("device_id",deviceId).in("status",["pending","acknowledged"]).is("playback_granted_at",null);
+  const {data,error}=await (remindersOnly
+    ? query.eq("command_type","TASK_REMINDER").order("expires_at").order("idempotency_key").limit(1)
+    : query.neq("command_type","TASK_REMINDER").order("created_at").limit(100));
   if(error)dbError(error);
   const commands=data??[];
   const taskIds=[...new Set(commands.filter(c=>c.command_type==="TASK_REMINDER")
@@ -46,6 +54,11 @@ export async function acknowledgeCommand(deviceId:string,id:string){
   const row=data as {status:string;id:string};if(row.status==="expired")throw new AppError("COMMAND_EXPIRED","Command has expired.",409);
   return {id:row.id,status:row.status};
 }
+export async function grantReminderPlayback(deviceId:string,id:string){
+  const {data,error}=await getDatabase().rpc("grant_reminder_playback",{p_device_id:deviceId,p_command_id:id});
+  if(error)dbError(error);
+  return {id,granted:data === true};
+}
 export async function finishCommand(deviceId:string,id:string,status:"executed"|"failed",result:Record<string,unknown>){
   const {data,error}=await getDatabase().rpc("finish_robot_command",{p_command_id:id,p_device_id:deviceId,p_status:status,p_result:result as Json});if(error)dbError(error);
   const row=data as {status:string;id:string};if(row.status==="expired")throw new AppError("COMMAND_EXPIRED","Command has expired.",409);
@@ -58,18 +71,40 @@ async function primaryDevice(){
 }
 export async function robotStatus(){
   const data=await primaryDevice();
-  if(!data)return {configured:false,connectivity:"not_configured" as const,device:null,last_telemetry_at:null};
+  if(!data)return {configured:false,connectivity:"not_configured" as const,device:null,
+    last_telemetry_at:null,last_attempt:null,reported_status:null};
   const now=Date.now(),last=data.last_seen_at?Date.parse(data.last_seen_at):0,age=now-last;
-  const onlineSeconds=Math.min(300,Math.max(5,Number(process.env.ARUKA_ONLINE_SECONDS)||30));
-  const staleSeconds=Math.max(onlineSeconds,Math.min(900,Number(process.env.ARUKA_STALE_SECONDS)||120));
+  // The firmware's ordinary authenticated probe runs once per minute.
+  const onlineSeconds=Math.min(300,Math.max(90,Number(process.env.ARUKA_ONLINE_SECONDS)||100));
+  const staleSeconds=Math.max(onlineSeconds,Math.min(900,Number(process.env.ARUKA_STALE_SECONDS)||240));
   const connectivity=data.revoked_at?"offline":!last?"offline":age<=onlineSeconds*1000?"online":age<=staleSeconds*1000?"stale":"offline";
-  const {data:telemetry,error:te}=await getDatabase().from("robot_telemetry").select("received_at").eq("device_id",data.id).order("received_at",{ascending:false}).limit(1).maybeSingle();if(te)dbError(te);
-  return {configured:true,connectivity,device:{name:data.device_name,last_seen_at:data.last_seen_at},last_telemetry_at:telemetry?.received_at??null};
+  const [telemetry,status]=await Promise.all([
+    getDatabase().from("robot_telemetry").select("recorded_at,received_at,temperature_c,humidity_percent,wifi_ip")
+      .eq("device_id",data.id).order("recorded_at",{ascending:false}).limit(1).maybeSingle(),
+    getDatabase().from("robot_events").select("timestamp,metadata").eq("device_id",data.id)
+      .eq("module","network").eq("event_type","device_status")
+      .order("timestamp",{ascending:false}).order("id",{ascending:false}).limit(1).maybeSingle(),
+  ]);
+  if(telemetry.error)dbError(telemetry.error);
+  if(status.error)dbError(status.error);
+  const metadata=status.data?.metadata;
+  const report=metadata && typeof metadata==="object" && !Array.isArray(metadata) ? metadata : null;
+  const reported=status.data && report ? {
+    recorded_at:status.data.timestamp,
+    mode:typeof report.mode==="string"?report.mode:null,
+    wifi_ip:typeof report.wifi_ip==="string"?report.wifi_ip:null,
+  }:null;
+  const last_attempt=telemetry.data ? {...telemetry.data,
+    wifi_ip:telemetry.data.wifi_ip==null?null:String(telemetry.data.wifi_ip),
+    sensor_valid:validDht11(telemetry.data.temperature_c,telemetry.data.humidity_percent)}:null;
+  return {configured:true,connectivity,device:{name:data.device_name,last_seen_at:data.last_seen_at},
+    last_telemetry_at:last_attempt?.received_at??null,last_attempt,reported_status:reported};
 }
 export async function latestTelemetry():Promise<RobotTelemetry|null>{
   const device=await primaryDevice();if(!device)return null;
   const {data,error}=await getDatabase().from("robot_telemetry").select("recorded_at,received_at,temperature_c,humidity_percent,distance_mm,wifi_ip")
-    .eq("device_id",device.id).order("recorded_at",{ascending:false}).limit(1).maybeSingle();if(error)dbError(error);
+    .eq("device_id",device.id).gte("temperature_c",0).lte("temperature_c",50).gte("humidity_percent",20).lte("humidity_percent",90)
+    .order("recorded_at",{ascending:false}).limit(1).maybeSingle();if(error)dbError(error);
   return data?{...data,wifi_ip:data.wifi_ip==null?null:String(data.wifi_ip)} as RobotTelemetry:null;
 }
 export async function telemetryHistory(hours:24|168){
@@ -77,7 +112,11 @@ export async function telemetryHistory(hours:24|168){
   const since=new Date(Date.now()-hours*3600_000).toISOString();
   const {data,error}=await getDatabase().from("robot_telemetry").select("recorded_at,received_at,temperature_c,humidity_percent,distance_mm,wifi_ip")
     .eq("device_id",device.id).gte("recorded_at",since).order("recorded_at").limit(hours===24?1000:5000);if(error)dbError(error);
-  return (data??[]).map(x=>({...x,wifi_ip:x.wifi_ip==null?null:String(x.wifi_ip)})) as RobotTelemetry[];
+  return (data??[]).map(row=>{
+    const valid=validDht11(row.temperature_c,row.humidity_percent);
+    return {...row,temperature_c:valid?row.temperature_c:null,
+      humidity_percent:valid?row.humidity_percent:null,wifi_ip:row.wifi_ip==null?null:String(row.wifi_ip)};
+  }) as RobotTelemetry[];
 }
 export async function listRobotEvents(options:{level?:string;module?:string;limit:number;offset:number}):Promise<{items:RobotEvent[];limit:number;offset:number;has_more:boolean}>{
   const device=await primaryDevice();if(!device)return {items:[],limit:options.limit,offset:options.offset,has_more:false};
