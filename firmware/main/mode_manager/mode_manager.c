@@ -12,6 +12,9 @@
 #include "voice/voice.h"
 #include "behavior/behavior.h"
 #include "sdkconfig.h"
+#if CONFIG_ARUKA_VISION_BENCH
+#include "explore/vision.h"
+#endif
 #if CONFIG_ARUKA_MOTOR_BENCH
 #include "motor/motor_bench.h"
 #endif
@@ -88,6 +91,9 @@ static esp_err_t release_resources(void) {
 #if CONFIG_ARUKA_MOTOR_BENCH
   aruka_motor_bench_disarm();
 #endif
+#if CONFIG_ARUKA_VISION_BENCH
+  esp_err_t vision_err = aruka_vision_stop();
+#endif
   if (aruka_mode_manager_state() != ARUKA_MODE_RELEASING)
     set_state(ARUKA_MODE_RELEASING);
 #if CONFIG_ARUKA_TOF_BENCH
@@ -96,6 +102,9 @@ static esp_err_t release_resources(void) {
     ESP_LOGE(TAG, "ToF cleanup incomplete: %s", esp_err_to_name(tof_err));
     return tof_err;
   }
+#endif
+#if CONFIG_ARUKA_VISION_BENCH
+  if (vision_err != ESP_OK) return vision_err;
 #endif
   esp_err_t err = aruka_voice_stop();
   if (err != ESP_OK) {
@@ -252,8 +261,38 @@ static void poll_explore(void) {
 }
 #endif
 
+#if CONFIG_ARUKA_VISION_BENCH
+static char s_vision_notice[80];
+static bool s_vision_preview;
+
+static void poll_vision(void) {
+  char notice[sizeof(s_vision_notice)];
+  bool show_preview;
+  const uint16_t *frame = aruka_vision_take_frame(notice, sizeof(notice), &show_preview);
+  if (frame || s_vision_preview != show_preview || strcmp(s_vision_notice, notice) != 0) {
+    if (aruka_expression_show_camera_frame(notice, frame, show_preview) == ESP_OK) {
+      strlcpy(s_vision_notice, notice, sizeof(s_vision_notice));
+      s_vision_preview = show_preview;
+    }
+  }
+  if (frame) aruka_vision_return_frame();
+}
+#endif
+
 static void activate_explore(void) {
-#if CONFIG_ARUKA_MOTOR_BENCH
+#if CONFIG_ARUKA_VISION_BENCH
+  esp_err_t err = aruka_vision_start();
+  if (err == ESP_OK) {
+    s_idle_notice_until = 0;
+    s_vision_notice[0] = '\0';
+    s_vision_preview = false;
+    set_state(ARUKA_MODE_VISION_ACTIVE);
+  } else {
+    ESP_LOGW(TAG, "Vision activation: %s", esp_err_to_name(err));
+    (void)aruka_expression_show_idle_message("Vision unavailable");
+    s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(1800);
+  }
+#elif CONFIG_ARUKA_MOTOR_BENCH
   if (aruka_motor_bench_arm() == ESP_OK) {
     s_idle_notice_until = 0;
     set_state(ARUKA_MODE_VISION_ACTIVE);
@@ -324,6 +363,12 @@ static void manager_task(void *arg) {
   if (behavior_err != ESP_OK)
     ESP_LOGE(TAG, "Behavior event service unavailable: %s", esp_err_to_name(behavior_err));
   set_state(ARUKA_MODE_IDLE);
+#if CONFIG_ARUKA_VISION_BENCH
+  char reset_notice[80];
+  aruka_vision_boot_status(reset_notice, sizeof(reset_notice));
+  if (reset_notice[0])
+    (void)aruka_expression_show_idle_message(reset_notice);
+#endif
   while (true) {
     if (xQueueReceive(s_events, &request, pdMS_TO_TICKS(100)) == pdTRUE &&
         (request.event > ARUKA_MODE_EVENT_TOUCH_AUDIO_TEST ||
@@ -344,7 +389,10 @@ static void manager_task(void *arg) {
     if (s_state == ARUKA_MODE_VOICE_ACTIVE && !aruka_voice_is_running()) {
       ESP_LOGI(TAG, "Voice session ended after inactivity or recognition exit");
       (void)release_resources();
-#if CONFIG_ARUKA_TOF_BENCH
+#if CONFIG_ARUKA_VISION_BENCH
+    } else if (s_state == ARUKA_MODE_VISION_ACTIVE) {
+      poll_vision();
+#elif CONFIG_ARUKA_TOF_BENCH
     } else if (s_state == ARUKA_MODE_VISION_ACTIVE) {
       poll_explore();
 #endif

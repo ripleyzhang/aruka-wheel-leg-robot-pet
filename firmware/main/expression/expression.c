@@ -4,12 +4,21 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#if CONFIG_ARUKA_VISION_BENCH
+#include "esp_heap_caps.h"
+#include "explore/vision.h"
+#endif
 
 #include "bsp/esp-box-3.h"
 #include "system/diagnostics.h"
 #include "mode_manager/mode_manager.h"
 #include "esp_log.h"
 #include "lvgl.h"
+#if CONFIG_ARUKA_VISION_BENCH
+#include "src/misc/cache/instance/lv_image_cache.h"
+#endif
 
 static const char * TAG = "ARUKA_EXPR";
 
@@ -27,6 +36,12 @@ static lv_obj_t *s_voice_button;
 static lv_obj_t *s_explore_button;
 static lv_obj_t *s_exit_button;
 static lv_obj_t *s_stop_button;
+#if CONFIG_ARUKA_VISION_BENCH
+enum { PREVIEW_WIDTH = 200, PREVIEW_HEIGHT = 150 };
+static lv_obj_t *s_vision_canvas;
+static uint8_t *s_vision_pixels;
+static uint32_t s_vision_stride;
+#endif
 #if CONFIG_ARUKA_MOTOR_BENCH
 static lv_obj_t *s_jog_button;
 
@@ -89,6 +104,16 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
   bool idle = state == ARUKA_UI_IDLE;
   bool voice = state == ARUKA_UI_VOICE_ACTIVE;
   bool vision = state == ARUKA_UI_VISION_ACTIVE;
+#if CONFIG_ARUKA_VISION_BENCH
+  set_hidden(s_face, vision);
+  if (!vision && s_vision_canvas) {
+    lv_image_cache_drop(lv_canvas_get_draw_buf(s_vision_canvas));
+    lv_obj_delete(s_vision_canvas);
+    s_vision_canvas = NULL;
+    free(s_vision_pixels);
+    s_vision_pixels = NULL;
+  }
+#endif
   set_hidden(s_voice_button, !(idle || state == ARUKA_UI_AUDIO_ONLY));
   set_hidden(s_explore_button, !idle);
   set_hidden(s_exit_button, !voice);
@@ -141,6 +166,58 @@ esp_err_t aruka_expression_show_explore_message(const char *message) {
   if (!message) return ESP_ERR_INVALID_ARG;
   return update_mode_ui(ARUKA_UI_VISION_ACTIVE, message);
 }
+
+#if CONFIG_ARUKA_VISION_BENCH
+esp_err_t aruka_expression_show_camera_frame(const char *message,
+                                             const uint16_t *pixels,
+                                             bool show_preview) {
+  if (!message || !s_initialized) return ESP_ERR_INVALID_ARG;
+  if (!bsp_display_lock(100)) return ESP_ERR_TIMEOUT;
+  if (s_ui_state != ARUKA_UI_VISION_ACTIVE) {
+    bsp_display_unlock();
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  if (pixels && !s_vision_canvas) {
+    s_vision_stride = lv_draw_buf_width_to_stride(PREVIEW_WIDTH, LV_COLOR_FORMAT_RGB565);
+    s_vision_pixels = heap_caps_aligned_alloc(
+        16, s_vision_stride * PREVIEW_HEIGHT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_vision_pixels) {
+      s_vision_canvas = lv_canvas_create(lv_obj_get_parent(s_mode_bar));
+      if (s_vision_canvas) {
+        lv_canvas_set_buffer(s_vision_canvas, s_vision_pixels, PREVIEW_WIDTH,
+                             PREVIEW_HEIGHT, LV_COLOR_FORMAT_RGB565);
+        lv_obj_align(s_vision_canvas, LV_ALIGN_TOP_MID, 0, 4);
+        lv_obj_move_to_index(s_vision_canvas, lv_obj_get_index(s_mode_bar));
+      } else {
+        free(s_vision_pixels);
+        s_vision_pixels = NULL;
+      }
+    }
+  }
+
+  if (pixels && s_vision_canvas) {
+    for (unsigned y = 0; y < PREVIEW_HEIGHT; ++y) {
+      const uint16_t *src = pixels + (y * ARUKA_VISION_HEIGHT / PREVIEW_HEIGHT) * ARUKA_VISION_WIDTH;
+      uint16_t *dst = (uint16_t *)(s_vision_pixels + y * s_vision_stride);
+      for (unsigned x = 0; x < PREVIEW_WIDTH; ++x)
+        dst[x] = src[x * ARUKA_VISION_WIDTH / PREVIEW_WIDTH];
+    }
+    lv_obj_invalidate(s_vision_canvas);
+    set_hidden(s_vision_canvas, false);
+  } else if (!show_preview) {
+    set_hidden(s_vision_canvas, true);
+  }
+  if (pixels && !s_vision_canvas) {
+    lv_label_set_text_fmt(s_mode_status, "%s | No preview RAM", message);
+  } else if (strcmp(lv_label_get_text(s_mode_status), message) != 0) {
+    lv_label_set_text(s_mode_status, message);
+  }
+  set_hidden(s_mode_status, false);
+  bsp_display_unlock();
+  return ESP_OK;
+}
+#endif
 
 static void setup_object(lv_obj_t * obj) {
   lv_obj_set_style_border_width(obj, 0, 0);

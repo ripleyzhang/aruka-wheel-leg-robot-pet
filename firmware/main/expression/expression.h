@@ -1,6 +1,8 @@
 
 #pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 // Visual persona.
@@ -39,6 +41,9 @@ esp_err_t aruka_set_face(aruka_face_persona_t persona,
 esp_err_t aruka_expression_set_mode_ui(aruka_expression_ui_state_t state);
 esp_err_t aruka_expression_show_idle_message(const char *message);
 esp_err_t aruka_expression_show_explore_message(const char *message);
+esp_err_t aruka_expression_show_camera_frame(const char *message,
+                                             const uint16_t *pixels,
+                                             bool show_preview);
 
 // The EXP-02 emotion setter/getter were removed: reward faces cannot be
 // represented accurately by the old emotion enum. Behavior owns face selection.

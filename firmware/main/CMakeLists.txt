@@ -42,12 +42,17 @@ if(CONFIG_ARUKA_MOTOR_BENCH)
     set(aruka_motor_source "motor/motor_bench.c")
 endif()
 
+if(CONFIG_ARUKA_VISION_BENCH)
+    set(aruka_vision_source "explore/vision.cpp")
+endif()
+
 idf_component_register(SRCS "firmware.c"
     "network/network.c"
     "network/voice_api.c"
     "sensor/dht11.c"
     ${aruka_tof_source}
     ${aruka_motor_source}
+    ${aruka_vision_source}
     "mode_manager/mode_manager.c"
     "system/diagnostics.c"
     "expression/expression.c"

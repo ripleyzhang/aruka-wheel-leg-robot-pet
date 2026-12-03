@@ -35,3 +35,11 @@ config ARUKA_MOTOR_BENCH
         Enable a touchscreen-initiated channel A jog using the candidate
         H5 pin map. Use only with verified wiring, STBY pull-down,
         an accessible power cutoff, and the wheel secured off the ground.
+
+config ARUKA_VISION_BENCH
+    bool "Enable H8 stationary camera detection"
+    depends on SPIRAM && !ARUKA_TOF_BENCH && !ARUKA_MOTOR_BENCH
+    select FLASH_COCO_DETECT_YOLO11N_320_S8_V1
+    default n
+    help
+        Run stationary C270 object detection on demand in Explore.
