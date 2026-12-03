@@ -38,6 +38,7 @@ esp_err_t aruka_set_face(aruka_face_persona_t persona,
                          aruka_face_expression_t expression);
 esp_err_t aruka_expression_set_mode_ui(aruka_expression_ui_state_t state);
 esp_err_t aruka_expression_show_idle_message(const char *message);
+esp_err_t aruka_expression_show_explore_message(const char *message);
 
 // The EXP-02 emotion setter/getter were removed: reward faces cannot be
 // represented accurately by the old emotion enum. Behavior owns face selection.

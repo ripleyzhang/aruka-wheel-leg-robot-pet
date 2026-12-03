@@ -8,10 +8,18 @@
 #include "mode_manager/mode_manager.h"
 #include "system/diagnostics.h"
 #include "sdkconfig.h"
+#if CONFIG_ARUKA_MOTOR_BENCH
+#include "motor/motor_bench.h"
+#endif
 
 static const char * TAG = "ARUKA";
 
 void app_main(void) {
+#if CONFIG_ARUKA_MOTOR_BENCH
+  esp_err_t motor_ret = aruka_motor_bench_init();
+  if (motor_ret != ESP_OK)
+    ESP_LOGE(TAG, "H5 motor bench unavailable: %s", esp_err_to_name(motor_ret));
+#endif
   ESP_LOGI(TAG, "Starting Aruka...");
   aruka_log_memory("startup");
   // Lightweight boot: start networking first, then display and manager. No

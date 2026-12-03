@@ -23,6 +23,7 @@ typedef enum {
   ARUKA_MODE_EVENT_AUDIO_COMPLETE,
   ARUKA_MODE_EVENT_AUDIO_CANCELLED,
   ARUKA_MODE_EVENT_AUDIO_FAILED,
+  ARUKA_MODE_EVENT_MOTOR_JOG,
 } aruka_mode_event_t;
 
 esp_err_t aruka_mode_manager_start(void);

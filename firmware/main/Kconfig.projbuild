@@ -18,3 +18,20 @@ menu "Aruka environmental telemetry"
             Use a test backend and a new ID for each run. Progress survives
             reboot and is isolated from the normal hourly journal.
 endmenu
+
+config ARUKA_TOF_BENCH
+    bool "Enable stationary Explore ToF diagnostics"
+    default n
+    select VL53L5CX_I2C_TIMEOUT
+    help
+        Enable the Explore button to sample a wired VL53L5CX over the BSP-owned
+        DOCK I2C bus. Confirm the breakout wiring and pull-ups before enabling.
+
+config ARUKA_MOTOR_BENCH
+    bool "Enable H5 single-motor bench test"
+    depends on !ARUKA_TOF_BENCH
+    default n
+    help
+        Enable a touchscreen-initiated channel A jog using the candidate
+        H5 pin map. Use only with verified wiring, STBY pull-down,
+        an accessible power cutoff, and the wheel secured off the ground.

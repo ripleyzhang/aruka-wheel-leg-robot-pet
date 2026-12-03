@@ -34,10 +34,20 @@ else()
         "#define ARUKA_DEVICE_TOKEN \"\"\n")
 endif()
 
+if(CONFIG_ARUKA_TOF_BENCH)
+    set(aruka_tof_source "explore/tof.c")
+endif()
+
+if(CONFIG_ARUKA_MOTOR_BENCH)
+    set(aruka_motor_source "motor/motor_bench.c")
+endif()
+
 idf_component_register(SRCS "firmware.c"
     "network/network.c"
     "network/voice_api.c"
     "sensor/dht11.c"
+    ${aruka_tof_source}
+    ${aruka_motor_source}
     "mode_manager/mode_manager.c"
     "system/diagnostics.c"
     "expression/expression.c"
@@ -46,7 +56,7 @@ idf_component_register(SRCS "firmware.c"
     "audio/board_codec.c"
     "behavior/behavior.c"
                     EMBED_FILES ${aruka_audio_files}
-                    REQUIRES esp_driver_gpio esp_driver_rmt esp_timer esp_wifi esp_event esp_netif nvs_flash esp_http_client mbedtls lwip espressif__cjson
+                    REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_rmt esp_timer esp_wifi esp_event esp_netif nvs_flash esp_http_client mbedtls lwip espressif__cjson
                     INCLUDE_DIRS "." "${CMAKE_CURRENT_BINARY_DIR}"
                     "network"
                     "expression"

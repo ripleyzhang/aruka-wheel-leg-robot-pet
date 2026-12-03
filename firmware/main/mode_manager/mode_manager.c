@@ -11,6 +11,14 @@
 #include "esp_heap_caps.h"
 #include "voice/voice.h"
 #include "behavior/behavior.h"
+#include "sdkconfig.h"
+#if CONFIG_ARUKA_MOTOR_BENCH
+#include "motor/motor_bench.h"
+#endif
+#if CONFIG_ARUKA_TOF_BENCH
+#include "esp_timer.h"
+#include "explore/tof.h"
+#endif
 #include <string.h>
 
 static const char *TAG = "ARUKA_MODE";
@@ -18,7 +26,6 @@ static QueueHandle_t s_events;
 static aruka_mode_state_t s_state = ARUKA_MODE_BOOT;
 static bool s_audio_initialized;
 static bool s_behavior_ready;
-static TickType_t s_mode_started;
 static uint32_t s_audio_token;
 static bool s_reminder_playing;
 static int s_reminder_result;
@@ -78,8 +85,18 @@ static esp_err_t ensure_audio(void) {
 }
 
 static esp_err_t release_resources(void) {
+#if CONFIG_ARUKA_MOTOR_BENCH
+  aruka_motor_bench_disarm();
+#endif
   if (aruka_mode_manager_state() != ARUKA_MODE_RELEASING)
     set_state(ARUKA_MODE_RELEASING);
+#if CONFIG_ARUKA_TOF_BENCH
+  esp_err_t tof_err = aruka_tof_stop();
+  if (tof_err != ESP_OK) {
+    ESP_LOGE(TAG, "ToF cleanup incomplete: %s", esp_err_to_name(tof_err));
+    return tof_err;
+  }
+#endif
   esp_err_t err = aruka_voice_stop();
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Voice cleanup incomplete (%s); holding RELEASING to prevent overlap",
@@ -133,7 +150,6 @@ static esp_err_t activate_voice(void) {
     }
     return err;
   }
-  s_mode_started = xTaskGetTickCount();
   set_state(ARUKA_MODE_VOICE_ACTIVE);
   return ESP_OK;
 }
@@ -159,7 +175,6 @@ static void play_reminder(void) {
   (void)aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
   set_state(ARUKA_MODE_AUDIO_ONLY);
   aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : "Task reminder");
-  s_mode_started = xTaskGetTickCount();
   if (++s_audio_token == 0) ++s_audio_token;
   esp_err_t err = time(NULL) < s_reminder_deadline
       ? aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token) : ESP_ERR_TIMEOUT;
@@ -181,7 +196,6 @@ static void play_audio_test(void) {
     err = aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
   if (err == ESP_OK) {
     set_state(ARUKA_MODE_AUDIO_ONLY);
-    s_mode_started = xTaskGetTickCount();
     if (++s_audio_token == 0) ++s_audio_token;
     err = aruka_audio_play_mode(ARUKA_CLIP_ASK, s_audio_token);
   }
@@ -193,12 +207,75 @@ static void play_audio_test(void) {
   aruka_log_memory("Audio Test playback started");
 }
 
-static void run_bounded_explore(void) {
-  // Vision processing is not part of the installed firmware. Keep FSM IDLE and
-  // report that fact instead of pretending to activate a bounded vision mode.
-  ESP_LOGW(TAG, "Explore is unavailable: no vision processor is installed");
+#if CONFIG_ARUKA_TOF_BENCH
+static int64_t s_tof_last_frame_us;
+static int64_t s_tof_next_log_us;
+static const char *s_tof_notice;
+static bool s_tof_faulted;
+
+static void explore_fault(esp_err_t err) {
+  ESP_LOGW(TAG, "Explore ToF fault: %s", esp_err_to_name(err));
+  s_tof_faulted = true;
+  (void)aruka_expression_show_explore_message("ToF fault - stopped");
+}
+
+static void poll_explore(void) {
+  if (s_tof_faulted) return;
+  aruka_tof_frame_t frame;
+  esp_err_t err = aruka_tof_poll(&frame);
+  if (err == ESP_ERR_NOT_FOUND) {
+    if (esp_timer_get_time() - s_tof_last_frame_us >= 1000000)
+      explore_fault(ESP_ERR_TIMEOUT);
+    return;
+  }
+  if (err != ESP_OK) {
+    explore_fault(err);
+    return;
+  }
+  s_tof_last_frame_us = frame.observed_us;
+  const char *notice = frame.valid_zones ? "ToF ranging - stationary" : "ToF: no valid targets";
+  if ((!s_tof_notice || strcmp(s_tof_notice, notice) != 0) &&
+      aruka_expression_show_explore_message(notice) == ESP_OK)
+    s_tof_notice = notice;
+
+  if (frame.observed_us < s_tof_next_log_us) return;
+  s_tof_next_log_us = frame.observed_us + 1000000;
+  ESP_LOGI(TAG, "ToF sample t=%lld us valid_mask=0x%04x",
+           (long long)frame.observed_us, frame.valid_zones);
+  for (unsigned zone = 0; zone < ARUKA_TOF_ZONES; zone += 4) {
+    ESP_LOGI(TAG, "ToF row %u mm/status: %d/%u %d/%u %d/%u %d/%u", zone / 4,
+             frame.distance_mm[zone], frame.target_status[zone],
+             frame.distance_mm[zone + 1], frame.target_status[zone + 1],
+             frame.distance_mm[zone + 2], frame.target_status[zone + 2],
+             frame.distance_mm[zone + 3], frame.target_status[zone + 3]);
+  }
+}
+#endif
+
+static void activate_explore(void) {
+#if CONFIG_ARUKA_MOTOR_BENCH
+  if (aruka_motor_bench_arm() == ESP_OK) {
+    s_idle_notice_until = 0;
+    set_state(ARUKA_MODE_VISION_ACTIVE);
+  } else {
+    (void)aruka_expression_show_idle_message("Motor bench unavailable");
+    s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(1800);
+  }
+#elif CONFIG_ARUKA_TOF_BENCH
+  s_idle_notice_until = 0;
+  set_state(ARUKA_MODE_ACTIVATING);
+  esp_err_t err = aruka_tof_start();
+  s_tof_last_frame_us = esp_timer_get_time();
+  s_tof_next_log_us = 0;
+  s_tof_notice = NULL;
+  s_tof_faulted = false;
+  set_state(ARUKA_MODE_VISION_ACTIVE);
+  if (err != ESP_OK) explore_fault(err);
+#else
+  ESP_LOGW(TAG, "Explore is unavailable: ToF bench diagnostics disabled");
   (void)aruka_expression_show_idle_message("Explore unavailable");
   s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(1800);
+#endif
 }
 
 static void process_event(aruka_mode_event_t event) {
@@ -234,7 +311,7 @@ static void process_event(aruka_mode_event_t event) {
     return;
   }
   if (event == ARUKA_MODE_EVENT_TOUCH_VOICE) (void)activate_voice();
-  else if (event == ARUKA_MODE_EVENT_TOUCH_EXPLORE) run_bounded_explore();
+  else if (event == ARUKA_MODE_EVENT_TOUCH_EXPLORE) activate_explore();
 }
 
 static void manager_task(void *arg) {
@@ -267,9 +344,10 @@ static void manager_task(void *arg) {
     if (s_state == ARUKA_MODE_VOICE_ACTIVE && !aruka_voice_is_running()) {
       ESP_LOGI(TAG, "Voice session ended after inactivity or recognition exit");
       (void)release_resources();
-    } else if (s_state == ARUKA_MODE_VISION_ACTIVE &&
-               xTaskGetTickCount() - s_mode_started >= pdMS_TO_TICKS(1500)) {
-      (void)release_resources();
+#if CONFIG_ARUKA_TOF_BENCH
+    } else if (s_state == ARUKA_MODE_VISION_ACTIVE) {
+      poll_explore();
+#endif
     } else if (s_state == ARUKA_MODE_RELEASING) {
       (void)release_resources();
     }
@@ -300,13 +378,23 @@ esp_err_t aruka_mode_manager_start(void) {
 
 esp_err_t aruka_mode_manager_post(aruka_mode_event_t event) {
   if (!s_events) return ESP_ERR_INVALID_STATE;
-  if (event < ARUKA_MODE_EVENT_TOUCH_VOICE || event > ARUKA_MODE_EVENT_AUDIO_FAILED)
+  if (event < ARUKA_MODE_EVENT_TOUCH_VOICE || event > ARUKA_MODE_EVENT_MOTOR_JOG)
     return ESP_ERR_INVALID_ARG;
   mode_request_t request = {
       .event = event,
       .idle_generation = __atomic_load_n(&s_idle_generation, __ATOMIC_ACQUIRE),
   };
   aruka_mode_state_t state = aruka_mode_manager_state();
+  if (event == ARUKA_MODE_EVENT_MOTOR_JOG) {
+#if CONFIG_ARUKA_MOTOR_BENCH
+    if (state == ARUKA_MODE_VISION_ACTIVE) return aruka_motor_bench_jog();
+#endif
+    return ESP_ERR_INVALID_STATE;
+  }
+#if CONFIG_ARUKA_MOTOR_BENCH
+  if (event == ARUKA_MODE_EVENT_STOP && state == ARUKA_MODE_VISION_ACTIVE)
+    aruka_motor_bench_disarm();
+#endif
   if (event <= ARUKA_MODE_EVENT_TOUCH_AUDIO_TEST && state != ARUKA_MODE_IDLE) {
     if ((event == ARUKA_MODE_EVENT_TOUCH_VOICE && state == ARUKA_MODE_VOICE_ACTIVE) ||
         (event == ARUKA_MODE_EVENT_TOUCH_EXPLORE && state == ARUKA_MODE_VISION_ACTIVE) ||

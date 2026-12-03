@@ -1,4 +1,5 @@
 
+#include "sdkconfig.h"
 #include "expression.h"
 
 #include <stdbool.h>
@@ -26,6 +27,10 @@ static lv_obj_t *s_voice_button;
 static lv_obj_t *s_explore_button;
 static lv_obj_t *s_exit_button;
 static lv_obj_t *s_stop_button;
+#if CONFIG_ARUKA_MOTOR_BENCH
+static lv_obj_t *s_jog_button;
+
+#endif
 
 // Current visual configuration.
 static aruka_face_persona_t s_persona = ARUKA_FACE_PERSONA_ALLUKA;
@@ -88,6 +93,9 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
   set_hidden(s_explore_button, !idle);
   set_hidden(s_exit_button, !voice);
   set_hidden(s_stop_button, !vision);
+#if CONFIG_ARUKA_MOTOR_BENCH
+  set_hidden(s_jog_button, !vision);
+#endif
   const char *status = notice;
   if (!status) {
     switch (state) {
@@ -95,7 +103,13 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
       case ARUKA_UI_ACTIVATING: status = "Loading..."; break;
       case ARUKA_UI_VOICE_ACTIVE: status = "Listening"; break;
       case ARUKA_UI_AUDIO_ONLY: status = "Playing reminder..."; break;
-      case ARUKA_UI_VISION_ACTIVE: status = "Exploring..."; break;
+      case ARUKA_UI_VISION_ACTIVE:
+#if CONFIG_ARUKA_MOTOR_BENCH
+        status = "H5 single-motor bench";
+#else
+        status = "Exploring...";
+#endif
+        break;
       case ARUKA_UI_RELEASING: status = "Stopping..."; break;
       case ARUKA_UI_IDLE: status = ""; break;
     }
@@ -121,6 +135,11 @@ void aruka_expression_show_voice_message(const char *message) {
 esp_err_t aruka_expression_show_idle_message(const char *message) {
   if (!message) return ESP_ERR_INVALID_ARG;
   return update_mode_ui(ARUKA_UI_IDLE, message);
+}
+
+esp_err_t aruka_expression_show_explore_message(const char *message) {
+  if (!message) return ESP_ERR_INVALID_ARG;
+  return update_mode_ui(ARUKA_UI_VISION_ACTIVE, message);
 }
 
 static void setup_object(lv_obj_t * obj) {
@@ -378,9 +397,16 @@ esp_err_t aruka_expression_init(void) {
   lv_obj_align(s_mode_status, LV_ALIGN_TOP_MID, 0, 3);
   lv_obj_set_style_text_color(s_mode_status, lv_color_hex(0x7966A1), 0);
   s_voice_button = make_mode_button(s_mode_bar, "Voice", -70, ARUKA_MODE_EVENT_TOUCH_VOICE);
-  s_explore_button = make_mode_button(s_mode_bar, "Explore", 70, ARUKA_MODE_EVENT_TOUCH_EXPLORE);
   s_exit_button = make_mode_button(s_mode_bar, "Exit Voice", 0, ARUKA_MODE_EVENT_STOP);
-  s_stop_button = make_mode_button(s_mode_bar, "Stop", 0, ARUKA_MODE_EVENT_STOP);
+#if CONFIG_ARUKA_MOTOR_BENCH
+  s_explore_button = make_mode_button(s_mode_bar, "Motor Bench", 70, ARUKA_MODE_EVENT_TOUCH_EXPLORE);
+  s_stop_button = make_mode_button(s_mode_bar, "Stop / Exit", 70, ARUKA_MODE_EVENT_STOP);
+  s_jog_button = make_mode_button(s_mode_bar, "Jog A", -70, ARUKA_MODE_EVENT_MOTOR_JOG);
+  set_hidden(s_jog_button, true);
+#else
+  s_explore_button = make_mode_button(s_mode_bar, "Explore", 70, ARUKA_MODE_EVENT_TOUCH_EXPLORE);
+  s_stop_button = make_mode_button(s_mode_bar, "Exit Explore", 0, ARUKA_MODE_EVENT_STOP);
+#endif
   set_hidden(s_exit_button, true);
   set_hidden(s_stop_button, true);
   set_hidden(s_mode_status, true);
