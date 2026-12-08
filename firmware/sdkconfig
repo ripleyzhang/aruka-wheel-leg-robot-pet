@@ -591,16 +591,9 @@ CONFIG_PARTITION_TABLE_OFFSET=0x8000
 CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
-#
-# Aruka environmental telemetry
-#
-CONFIG_ARUKA_DHT11_GPIO=21
-CONFIG_ARUKA_TELEMETRY_TEST_RUN=0
-# end of Aruka environmental telemetry
-
 # CONFIG_ARUKA_TOF_BENCH is not set
 # CONFIG_ARUKA_MOTOR_BENCH is not set
-CONFIG_ARUKA_VISION_BENCH=y
+CONFIG_ARUKA_CAMERA_BENCH=y
 
 #
 # ESP Speech Recognition

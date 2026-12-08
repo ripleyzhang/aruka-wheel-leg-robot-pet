@@ -1,4 +1,5 @@
 #include "vision.h"
+#include "sdkconfig.h"
 
 #include <atomic>
 #include <cmath>
@@ -8,7 +9,6 @@
 #include <memory>
 #include <new>
 
-#include "dl_detect_yolo11_postprocessor.hpp"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_attr.h"
@@ -23,21 +23,36 @@
 #include "usb/usb_host.h"
 #include "usb/uvc_host.h"
 
-#include "coco_labels.h"
 #include "mjpeg_tables.h"
+
+#if CONFIG_ARUKA_CAMERA_BENCH
+#include "system/diagnostics.h"
+#else
+#include "dl_detect_yolo11_postprocessor.hpp"
+#include "coco_labels.h"
 
 #if !CONFIG_COCO_DETECT_MODEL_IN_FLASH_RODATA || !CONFIG_FLASH_COCO_DETECT_YOLO11N_320_S8_V1
 #error "H8 requires the embedded 320-pixel COCO detector"
 #endif
 
 extern const uint8_t coco_detect_espdl[] asm("_binary_coco_detect_espdl_start");
+#endif
 
 namespace {
 constexpr char TAG[] = "ARUKA_VISION";
 constexpr unsigned Width = ARUKA_VISION_WIDTH;
 constexpr unsigned Height = ARUKA_VISION_HEIGHT;
 constexpr size_t JpegCapacity = 64 * 1024;
+#if CONFIG_ARUKA_CAMERA_BENCH
+constexpr int64_t ResultMaxAgeUs = 3000000;
+constexpr int64_t SoakIntervalUs = 60000000;
+std::atomic<unsigned> capture_count{0}, rejected_count{0};
+unsigned received_sequence;
+int64_t activation_us;
+std::atomic<const char *> camera_state{"OFF"};
+#else
 constexpr int64_t ResultMaxAgeUs = 10000000; // Diagnostic limit, never a motion lease.
+#endif
 enum FrameSlot { Idle, Requested, Writing, Ready };
 enum HostState { Starting, Online, Finished, Failed };
 enum Checkpoint { UsbStart, StreamOpen, FrameWait, JpegDecode, ModelLoad, Inference, Cleanup };
@@ -82,7 +97,9 @@ bool preview_busy() {
 }
 
 void memory(const char *stage) {
-  ESP_LOGI(TAG, "%s: internal=%u largest=%u DMA=%u DMA largest=%u PSRAM=%u PSRAM largest=%u stack HWM=%u",
+  char message[192];
+  snprintf(message, sizeof(message),
+           "%s bytes: internal=%u largest=%u DMA=%u largest=%u PSRAM=%u largest=%u worker stack HWM=%u",
            stage, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
@@ -90,6 +107,10 @@ void memory(const char *stage) {
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
            (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  ESP_LOGI(TAG, "%s", message);
+#if CONFIG_ARUKA_CAMERA_BENCH
+  aruka_diag_event("INFO", "sensor", "camera_memory", message);
+#endif
 }
 
 void usb_task(void *) {
@@ -137,12 +158,24 @@ void stream_event(const uvc_host_stream_event_data_t *event, void *) {
 }
 
 bool frame_event(const uvc_host_frame_t *frame, void *) {
-  if (stop_requested || disconnected || frame->data_len > JpegCapacity ||
+  if (stop_requested || disconnected) return true;
+  if (!frame->data_len || frame->data_len > JpegCapacity ||
       frame->vs_format.h_res != Width || frame->vs_format.v_res != Height ||
-      frame->vs_format.format != UVC_VS_FORMAT_MJPEG) return true;
+      frame->vs_format.format != UVC_VS_FORMAT_MJPEG) {
+#if CONFIG_ARUKA_CAMERA_BENCH
+    ++rejected_count;
+#endif
+    return true;
+  }
+#if CONFIG_ARUKA_CAMERA_BENCH
+  const unsigned sequence = ++capture_count;
+#endif
   int expected = Requested;
   if (!frame_slot.compare_exchange_strong(expected, Writing)) return true;
   received_us = esp_timer_get_time();
+#if CONFIG_ARUKA_CAMERA_BENCH
+  received_sequence = sequence;
+#endif
   jpeg_size = frame->data_len;
   memcpy(jpeg, frame->data, jpeg_size);
   frame_slot = Ready;
@@ -196,6 +229,14 @@ esp_err_t open_camera(const Camera &camera, uvc_host_stream_hdl_t *stream) {
                actual.h_res, actual.v_res, actual.fps);
       if (actual.format != UVC_VS_FORMAT_MJPEG || actual.h_res != Width || actual.v_res != Height)
         err = ESP_ERR_NOT_SUPPORTED;
+#if CONFIG_ARUKA_CAMERA_BENCH
+      if (err == ESP_OK) {
+        char message[96];
+        snprintf(message, sizeof(message), "U1 negotiated MJPEG %ux%u at %.1f fps",
+                 actual.h_res, actual.v_res, actual.fps);
+        aruka_diag_event("INFO", "sensor", "camera_format", message);
+      }
+#endif
     }
   }
   return err;
@@ -225,6 +266,60 @@ bool decode(uint8_t *pixels) {
   return ok;
 }
 
+#if CONFIG_ARUKA_CAMERA_BENCH
+struct CaptureStats {
+  int64_t first_us = 0;
+  int64_t last_us = 0;
+  int64_t max_gap_us = 0;
+  unsigned first_capture_count = 0;
+  unsigned last_capture_count = 0;
+  unsigned decoded = 0;
+  unsigned decode_errors = 0;
+  bool soak_reported = false;
+
+  void process(uint8_t *pixels) {
+    checkpoint(JpegDecode);
+    if (!decode(pixels)) {
+      ++decode_errors;
+      camera_state = "FAULT";
+      publish("JPEG decode error");
+      return;
+    }
+    if (stop_requested || disconnected) return;
+    if (!decoded) {
+      first_us = received_us;
+      first_capture_count = received_sequence;
+      char message[96];
+      snprintf(message, sizeof(message), "U1 first decoded frame in %lld ms",
+               (long long)((esp_timer_get_time() - activation_us) / 1000));
+      aruka_diag_event("INFO", "sensor", "camera_startup", message);
+    } else if (received_us - last_us > max_gap_us) {
+      max_gap_us = received_us - last_us;
+    }
+    last_us = received_us;
+    last_capture_count = received_sequence;
+    ++decoded;
+    camera_state = "ACTIVE";
+    publish("", received_us, reinterpret_cast<const uint16_t *>(pixels));
+    if (!soak_reported && last_us - first_us >= SoakIntervalUs) {
+      report("60 s window");
+      soak_reported = true;
+    }
+  }
+
+  void report(const char *stage) const {
+    const double seconds = (last_us - first_us) / 1000000.0;
+    char message[192];
+    snprintf(message, sizeof(message),
+             "U1 %s: %.1f s, capture %.1f fps, decode %.1f fps, decoded=%u, rejected=%u, decode errors=%u, max frame gap=%lld ms",
+             stage, seconds, seconds > 0 ? (last_capture_count - first_capture_count) / seconds : 0.0,
+             seconds > 0 ? (decoded - 1) / seconds : 0.0, decoded, rejected_count.load(),
+             decode_errors, (long long)(max_gap_us / 1000));
+    ESP_LOGI(TAG, "%s", message);
+    aruka_diag_event("INFO", "sensor", "camera_capture", message);
+  }
+};
+#else
 bool valid_tensor(const dl::TensorBase *tensor, int side, int channels) {
   return tensor && tensor->data && tensor->dtype == dl::DATA_TYPE_INT8 &&
          tensor->shape.size() == 4 && tensor->shape[0] == 1 &&
@@ -311,6 +406,7 @@ void detect(Detector &detector, uint8_t *pixels) {
            (long long)capture, (long long)((decoded - start) / 1000),
            (long long)((done - decoded) / 1000), (long long)((done - capture) / 1000), label);
 }
+#endif
 
 void close_camera(uvc_host_stream_hdl_t stream) {
   if (!stream) return;
@@ -323,11 +419,19 @@ void close_camera(uvc_host_stream_hdl_t stream) {
 }
 
 void capture_loop(uint8_t *pixels) {
+#if !CONFIG_ARUKA_CAMERA_BENCH
   Detector detector;
   bool model_ready = false;
+#endif
   while (!stop_requested) {
     Camera camera{};
     if (xQueueReceive(camera_queue, &camera, pdMS_TO_TICKS(100)) != pdTRUE) continue;
+#if CONFIG_ARUKA_CAMERA_BENCH
+    camera_state = "INITIALIZING";
+    CaptureStats stats;
+    capture_count = 0;
+    rejected_count = 0;
+#else
     if (!model_ready) {
       if (!detector.start()) {
         ESP_LOGE(TAG, "YOLO11n tensors or processors unavailable");
@@ -336,15 +440,20 @@ void capture_loop(uint8_t *pixels) {
       }
       model_ready = true;
     }
+#endif
     if (stop_requested) break;
     uvc_host_stream_hdl_t stream = nullptr;
     checkpoint(StreamOpen);
     esp_err_t err = open_camera(camera, &stream);
     if (err == ESP_OK) {
       checkpoint(FrameWait);
+#if CONFIG_ARUKA_CAMERA_BENCH
+      publish("Waiting for first camera frame");
+#else
       publish("Waiting for first detection");
-      memory("camera streaming");
       bool logged_model = false;
+#endif
+      memory("camera streaming");
       int64_t frame_wait_started = esp_timer_get_time();
       bool frame_warning = false;
       while (!stop_requested && !disconnected) {
@@ -356,24 +465,43 @@ void capture_loop(uint8_t *pixels) {
         }
         if (state == Idle) frame_slot = Requested;
         if (state == Ready) {
+#if CONFIG_ARUKA_CAMERA_BENCH
+          stats.process(pixels);
+#else
           detect(detector, pixels);
-          checkpoint(FrameWait);
           if (!logged_model) {
             memory("after first inference attempt");
             logged_model = true;
           }
+#endif
+          checkpoint(FrameWait);
           frame_slot = Idle;
           frame_wait_started = esp_timer_get_time();
           frame_warning = false;
         } else if (!frame_warning && esp_timer_get_time() - frame_wait_started > 3000000) {
           publish("No usable MJPEG frames");
           ESP_LOGW(TAG, "No usable 320x240 MJPEG frame within 3 s");
+#if CONFIG_ARUKA_CAMERA_BENCH
+          camera_state = "FAULT";
+          aruka_diag_event("WARN", "sensor", "camera_no_frames",
+                           "U1 no usable 320x240 MJPEG frame within 3 s");
+#endif
           frame_warning = true;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
       }
+#if CONFIG_ARUKA_CAMERA_BENCH
+      if (!stop_requested) camera_state = "BLOCKED";
+      stats.report(stop_requested ? "stopped" : "disconnected");
+#endif
     } else {
       ESP_LOGW(TAG, "Open camera: %s", esp_err_to_name(err));
+#if CONFIG_ARUKA_CAMERA_BENCH
+      camera_state = "FAULT";
+      char message[96];
+      snprintf(message, sizeof(message), "U1 camera open: %s", esp_err_to_name(err));
+      aruka_diag_event("WARN", "sensor", "camera_open_failure", message);
+#endif
     }
     checkpoint(Cleanup);
     close_camera(stream);
@@ -407,6 +535,9 @@ void vision_task(void *) {
       if (err == ESP_OK) {
         ESP_LOGI(TAG, "USB host ready; waiting for a camera (debug via UART0)");
         publish("Waiting for camera");
+#if CONFIG_ARUKA_CAMERA_BENCH
+        camera_state = "BLOCKED";
+#endif
         capture_loop(pixels);
         checkpoint(Cleanup);
         while ((err = uvc_host_uninstall()) != ESP_OK) {
@@ -416,15 +547,27 @@ void vision_task(void *) {
       } else {
         ESP_LOGE(TAG, "UVC install: %s", esp_err_to_name(err));
         publish("UVC unavailable - Exit");
+#if CONFIG_ARUKA_CAMERA_BENCH
+        camera_state = "FAULT";
+        aruka_diag_event("ERROR", "sensor", "camera_start_failure", "U1 UVC driver install failed");
+#endif
       }
     } else if (!stop_requested) {
       publish("USB host unavailable - Exit");
+#if CONFIG_ARUKA_CAMERA_BENCH
+      camera_state = "FAULT";
+      aruka_diag_event("ERROR", "sensor", "camera_start_failure", "U1 USB host install failed");
+#endif
     }
     host_stop = true;
     while (host_state == Online) vTaskDelay(pdMS_TO_TICKS(20));
   } else {
     ESP_LOGE(TAG, "Unable to allocate H8 buffers, queue or USB event task");
     publish("Vision resources unavailable - Exit");
+#if CONFIG_ARUKA_CAMERA_BENCH
+    camera_state = "FAULT";
+    aruka_diag_event("ERROR", "sensor", "camera_start_failure", "U1 camera resource allocation failed");
+#endif
   }
 
   checkpoint(Cleanup);
@@ -444,7 +587,12 @@ void vision_task(void *) {
 
 esp_err_t aruka_vision_start(void) {
   if (running) return ESP_ERR_INVALID_STATE;
+#if CONFIG_ARUKA_CAMERA_BENCH
+  activation_us = esp_timer_get_time();
+  camera_state = "INITIALIZING";
+#else
   if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 8 * 1024 * 1024) return ESP_ERR_NO_MEM;
+#endif
   publish("Starting USB host");
   stop_requested = false;
   host_stop = false;
@@ -454,6 +602,9 @@ esp_err_t aruka_vision_start(void) {
   checkpoint(UsbStart);
   running = true;
   if (xTaskCreate(vision_task, "h8_vision", 16 * 1024, nullptr, 5, nullptr) != pdPASS) {
+#if CONFIG_ARUKA_CAMERA_BENCH
+    camera_state = "FAULT";
+#endif
     running = false;
     retained_checkpoint = 0;
     return ESP_ERR_NO_MEM;
@@ -463,8 +614,16 @@ esp_err_t aruka_vision_start(void) {
 
 esp_err_t aruka_vision_stop(void) {
   stop_requested = true;
-  return running ? ESP_ERR_NOT_FINISHED : ESP_OK;
+  if (running) return ESP_ERR_NOT_FINISHED;
+#if CONFIG_ARUKA_CAMERA_BENCH
+  camera_state = "OFF";
+#endif
+  return ESP_OK;
 }
+
+#if CONFIG_ARUKA_CAMERA_BENCH
+const char *aruka_vision_camera_state(void) { return camera_state.load(); }
+#endif
 
 void aruka_vision_boot_status(char *text, size_t size) {
   const uint32_t saved = retained_checkpoint;
@@ -522,7 +681,7 @@ const uint16_t *aruka_vision_take_frame(char *text, size_t size, bool *show_prev
   const bool stale = status_received_us &&
                      (disconnected || now - status_received_us > ResultMaxAgeUs);
   *show_preview = status_received_us && !stale;
-  strlcpy(text, stale ? "Waiting for fresh detection" : status_text, size);
+  strlcpy(text, stale ? "Waiting for fresh camera frame" : status_text, size);
   const uint16_t *frame = *show_preview ? preview_frame : nullptr;
   preview_frame = nullptr;
   preview_borrowed = frame != nullptr;

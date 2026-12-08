@@ -12,7 +12,7 @@
 #include "voice/voice.h"
 #include "behavior/behavior.h"
 #include "sdkconfig.h"
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 #include "explore/vision.h"
 #endif
 #if CONFIG_ARUKA_MOTOR_BENCH
@@ -51,18 +51,14 @@ aruka_reminder_result_t aruka_mode_manager_take_reminder_result(void) {
 static TickType_t s_idle_notice_until;
 static void process_event(aruka_mode_event_t event);
 
-static const char *state_name(aruka_mode_state_t state) {
-  static const char *names[] = {"BOOT", "IDLE", "ACTIVATING", "VOICE_ACTIVE",
-                                "AUDIO_ONLY", "VISION_ACTIVE", "RELEASING"};
-  return state <= ARUKA_MODE_RELEASING ? names[state] : "UNKNOWN";
-}
-
 static void set_state(aruka_mode_state_t state) {
   if (state == ARUKA_MODE_IDLE)
     __atomic_add_fetch(&s_idle_generation, 1, __ATOMIC_RELAXED);
   __atomic_store_n(&s_state, state, __ATOMIC_RELEASE);
-  ESP_LOGI(TAG, "State=%s mode stack high-water=%u bytes", state_name(state),
-           (unsigned)uxTaskGetStackHighWaterMark(NULL));
+  unsigned stack_hwm = uxTaskGetStackHighWaterMark(NULL);
+  ESP_LOGI(TAG, "State=%s mode stack high-water=%u bytes", aruka_diag_mode_name(state), stack_hwm);
+  aruka_diag_mode_stack(stack_hwm);
+  aruka_diag_event("INFO", "system", "mode_transition", aruka_diag_mode_name(state));
   static const aruka_expression_ui_state_t ui_states[] = {
       ARUKA_UI_BOOT, ARUKA_UI_IDLE, ARUKA_UI_ACTIVATING,
       ARUKA_UI_VOICE_ACTIVE, ARUKA_UI_AUDIO_ONLY,
@@ -83,6 +79,7 @@ static esp_err_t ensure_audio(void) {
     s_audio_initialized = true;
     return ESP_OK;
   }
+  aruka_diag_event("ERROR", "expression", "hardware_init_failure", "Audio initialization failed");
   ESP_LOGE(TAG, "Audio player initialization failed: %s", esp_err_to_name(err));
   return err;
 }
@@ -91,7 +88,7 @@ static esp_err_t release_resources(void) {
 #if CONFIG_ARUKA_MOTOR_BENCH
   aruka_motor_bench_disarm();
 #endif
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
   esp_err_t vision_err = aruka_vision_stop();
 #endif
   if (aruka_mode_manager_state() != ARUKA_MODE_RELEASING)
@@ -103,7 +100,7 @@ static esp_err_t release_resources(void) {
     return tof_err;
   }
 #endif
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
   if (vision_err != ESP_OK) return vision_err;
 #endif
   esp_err_t err = aruka_voice_stop();
@@ -152,6 +149,8 @@ static esp_err_t activate_voice(void) {
   if (err == ESP_OK && aruka_network_get_state() != ARUKA_NET_CONNECTED)
     err = ESP_ERR_INVALID_STATE;
   if (err != ESP_OK) {
+    aruka_diag_event("ERROR", "voice", err == ESP_ERR_NO_MEM ? "allocation_failure" : "voice_init_failure",
+                     err == ESP_ERR_NO_MEM ? "Voice memory admission or allocation failed" : "Voice activation failed");
     ESP_LOGE(TAG, "Voice activation failed: %s", esp_err_to_name(err));
     if (release_resources() == ESP_OK) {
       (void)aruka_expression_show_idle_message("Voice unavailable");
@@ -195,7 +194,7 @@ static void play_reminder(void) {
 
 static void play_audio_test(void) {
   if (s_state != ARUKA_MODE_IDLE) {
-    ESP_LOGW(TAG, "Audio Test ignored while state=%s", state_name(s_state));
+    ESP_LOGW(TAG, "Audio Test ignored while state=%s", aruka_diag_mode_name(s_state));
     return;
   }
   set_state(ARUKA_MODE_ACTIVATING);
@@ -223,6 +222,7 @@ static const char *s_tof_notice;
 static bool s_tof_faulted;
 
 static void explore_fault(esp_err_t err) {
+  aruka_diag_event("ERROR", "sensor", "tof_failure", "ToF initialization or acquisition failed");
   ESP_LOGW(TAG, "Explore ToF fault: %s", esp_err_to_name(err));
   s_tof_faulted = true;
   (void)aruka_expression_show_explore_message("ToF fault - stopped");
@@ -261,7 +261,7 @@ static void poll_explore(void) {
 }
 #endif
 
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 static char s_vision_notice[80];
 static bool s_vision_preview;
 
@@ -280,7 +280,7 @@ static void poll_vision(void) {
 #endif
 
 static void activate_explore(void) {
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
   esp_err_t err = aruka_vision_start();
   if (err == ESP_OK) {
     s_idle_notice_until = 0;
@@ -288,6 +288,7 @@ static void activate_explore(void) {
     s_vision_preview = false;
     set_state(ARUKA_MODE_VISION_ACTIVE);
   } else {
+    aruka_diag_event("ERROR", "sensor", "hardware_init_failure", "Vision initialization failed");
     ESP_LOGW(TAG, "Vision activation: %s", esp_err_to_name(err));
     (void)aruka_expression_show_idle_message("Vision unavailable");
     s_idle_notice_until = xTaskGetTickCount() + pdMS_TO_TICKS(1800);
@@ -324,6 +325,12 @@ static void process_event(aruka_mode_event_t event) {
     if (s_state != ARUKA_MODE_AUDIO_ONLY &&
         !(event == ARUKA_MODE_EVENT_AUDIO_FAILED && s_state == ARUKA_MODE_ACTIVATING)) return;
     ESP_LOGI(TAG, "Audio lifecycle event=%d", event);
+    if (event != ARUKA_MODE_EVENT_AUDIO_CANCELLED) {
+      bool passed = event == ARUKA_MODE_EVENT_AUDIO_COMPLETE;
+      aruka_diag_event(passed ? "INFO" : "ERROR", s_reminder_playing ? "task" : "system",
+                       s_reminder_playing ? "reminder_result" : "audio_test_result",
+                       passed ? "Audio playback PASS" : "Audio playback FAIL");
+    }
     if (s_reminder_playing) {
       s_reminder_playing = false;
       __atomic_store_n(&s_reminder_result, event == ARUKA_MODE_EVENT_AUDIO_COMPLETE
@@ -346,7 +353,7 @@ static void process_event(aruka_mode_event_t event) {
     return;
   }
   if (s_state != ARUKA_MODE_IDLE) {
-    ESP_LOGW(TAG, "Ignoring mode event=%d while state=%s", event, state_name(s_state));
+    ESP_LOGW(TAG, "Ignoring mode event=%d while state=%s", event, aruka_diag_mode_name(s_state));
     return;
   }
   if (event == ARUKA_MODE_EVENT_TOUCH_VOICE) (void)activate_voice();
@@ -360,10 +367,12 @@ static void manager_task(void *arg) {
   set_state(ARUKA_MODE_BOOT);
   esp_err_t behavior_err = aruka_behavior_init();
   s_behavior_ready = behavior_err == ESP_OK;
-  if (behavior_err != ESP_OK)
+  if (behavior_err != ESP_OK) {
     ESP_LOGE(TAG, "Behavior event service unavailable: %s", esp_err_to_name(behavior_err));
+    aruka_diag_event("ERROR", "behavior", "behavior_init_failure", "Behavior initialization failed");
+  }
   set_state(ARUKA_MODE_IDLE);
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
   char reset_notice[80];
   aruka_vision_boot_status(reset_notice, sizeof(reset_notice));
   if (reset_notice[0])
@@ -389,7 +398,7 @@ static void manager_task(void *arg) {
     if (s_state == ARUKA_MODE_VOICE_ACTIVE && !aruka_voice_is_running()) {
       ESP_LOGI(TAG, "Voice session ended after inactivity or recognition exit");
       (void)release_resources();
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
     } else if (s_state == ARUKA_MODE_VISION_ACTIVE) {
       poll_vision();
 #elif CONFIG_ARUKA_TOF_BENCH
@@ -448,7 +457,7 @@ esp_err_t aruka_mode_manager_post(aruka_mode_event_t event) {
         (event == ARUKA_MODE_EVENT_TOUCH_EXPLORE && state == ARUKA_MODE_VISION_ACTIVE) ||
         (event == ARUKA_MODE_EVENT_TOUCH_AUDIO_TEST && state == ARUKA_MODE_AUDIO_ONLY))
       return ESP_OK;
-    ESP_LOGI(TAG, "Mode touch rejected: busy (%s)", state_name(state));
+    ESP_LOGI(TAG, "Mode touch rejected: busy (%s)", aruka_diag_mode_name(state));
     return ESP_ERR_INVALID_STATE;
   }
   return xQueueSend(s_events, &request, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;

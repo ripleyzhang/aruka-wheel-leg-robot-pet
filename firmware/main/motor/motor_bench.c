@@ -5,7 +5,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "sdkconfig.h"
 
 // H5 candidate wiring, channel A of one module only.
 #define BENCH_IN1 GPIO_NUM_10
@@ -14,12 +13,6 @@
 #define BENCH_STBY GPIO_NUM_14
 #define BENCH_JOG_US 300000
 #define BENCH_DUTY 51  // 51 / 256, approximately 20%.
-
-_Static_assert(CONFIG_ARUKA_DHT11_GPIO != BENCH_IN1 &&
-               CONFIG_ARUKA_DHT11_GPIO != BENCH_IN2 &&
-               CONFIG_ARUKA_DHT11_GPIO != BENCH_PWM &&
-               CONFIG_ARUKA_DHT11_GPIO != BENCH_STBY,
-               "H5 motor outputs must not overlap DHT11 DATA");
 
 static const char *TAG = "ARUKA_MOTOR";
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;

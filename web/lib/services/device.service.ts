@@ -1,7 +1,7 @@
 import "server-only";
 import { getDatabase } from "@/lib/supabase/server";
 import { AppError,dbError } from "@/lib/api/responses";
-import type { DeviceEventInput,TelemetryInput } from "@/lib/device/validation";
+import { monitorSnapshotSchema, type DeviceEventInput, type MonitorSnapshot, type TelemetryInput } from "@/lib/device/validation";
 import type { RobotEvent,RobotTelemetry } from "@/types/domain";
 import type { Json } from "@/types/database";
 
@@ -22,6 +22,15 @@ export async function saveEvents(deviceId:string,events:DeviceEventInput[]){
   const {data,error}=await getDatabase().from("robot_events").upsert(rows,{onConflict:"device_id,client_event_id",ignoreDuplicates:true}).select("id");
   if(error)dbError(error);return {accepted:data?.length??0,duplicates:events.length-(data?.length??0)};
 }
+export async function saveMonitorSnapshot(deviceId: string, snapshot: MonitorSnapshot, receivedAt: string) {
+  const {error} = await getDatabase().from("robot_devices").update({
+    monitor_snapshot: snapshot,
+    monitor_received_at: receivedAt,
+  }).eq("id", deviceId).is("revoked_at", null)
+    .or(`monitor_received_at.is.null,monitor_received_at.lt.${receivedAt}`);
+  if (error) dbError(error);
+}
+
 export async function deviceCommands(deviceId:string, remindersOnly = false){
   const db=getDatabase();
   const {error:materializeError}=await db.rpc("materialize_due_reminders",{p_device_id:deviceId});if(materializeError)dbError(materializeError);
@@ -64,41 +73,52 @@ export async function finishCommand(deviceId:string,id:string,status:"executed"|
   const row=data as {status:string;id:string};if(row.status==="expired")throw new AppError("COMMAND_EXPIRED","Command has expired.",409);
   return {id:row.id,status:row.status};
 }
+const primaryDeviceColumns = "id,device_name,last_seen_at,revoked_at";
 async function primaryDevice(){
-  const {data,error}=await getDatabase().from("robot_devices").select("id,device_name,last_seen_at,revoked_at,created_at")
+  const {data,error}=await getDatabase().from("robot_devices").select(primaryDeviceColumns)
     .order("revoked_at",{ascending:true,nullsFirst:true}).order("created_at").limit(1).maybeSingle();if(error)dbError(error);
   return data;
 }
-export async function robotStatus(){
-  const data=await primaryDevice();
-  if(!data)return {configured:false,connectivity:"not_configured" as const,device:null,
-    last_telemetry_at:null,last_attempt:null,reported_status:null};
-  const now=Date.now(),last=data.last_seen_at?Date.parse(data.last_seen_at):0,age=now-last;
-  // The firmware's ordinary authenticated probe runs once per minute.
-  const onlineSeconds=Math.min(300,Math.max(90,Number(process.env.ARUKA_ONLINE_SECONDS)||100));
-  const staleSeconds=Math.max(onlineSeconds,Math.min(900,Number(process.env.ARUKA_STALE_SECONDS)||240));
-  const connectivity=data.revoked_at?"offline":!last?"offline":age<=onlineSeconds*1000?"online":age<=staleSeconds*1000?"stale":"offline";
-  const [telemetry,status]=await Promise.all([
-    getDatabase().from("robot_telemetry").select("recorded_at,received_at,temperature_c,humidity_percent,wifi_ip")
-      .eq("device_id",data.id).order("recorded_at",{ascending:false}).limit(1).maybeSingle(),
-    getDatabase().from("robot_events").select("timestamp,metadata").eq("device_id",data.id)
-      .eq("module","network").eq("event_type","device_status")
-      .order("timestamp",{ascending:false}).order("id",{ascending:false}).limit(1).maybeSingle(),
-  ]);
-  if(telemetry.error)dbError(telemetry.error);
-  if(status.error)dbError(status.error);
-  const metadata=status.data?.metadata;
-  const report=metadata && typeof metadata==="object" && !Array.isArray(metadata) ? metadata : null;
-  const reported=status.data && report ? {
-    recorded_at:status.data.timestamp,
-    mode:typeof report.mode==="string"?report.mode:null,
-    wifi_ip:typeof report.wifi_ip==="string"?report.wifi_ip:null,
-  }:null;
-  const last_attempt=telemetry.data ? {...telemetry.data,
-    wifi_ip:telemetry.data.wifi_ip==null?null:String(telemetry.data.wifi_ip),
-    sensor_valid:validDht11(telemetry.data.temperature_c,telemetry.data.humidity_percent)}:null;
-  return {configured:true,connectivity,device:{name:data.device_name,last_seen_at:data.last_seen_at},
-    last_telemetry_at:last_attempt?.received_at??null,last_attempt,reported_status:reported};
+export async function robotStatus() {
+  const db = getDatabase();
+  const {data, error} = await db.from("robot_devices")
+    .select(`${primaryDeviceColumns},monitor_snapshot,monitor_received_at`)
+    .order("revoked_at", {ascending: true, nullsFirst: true}).order("created_at")
+    .limit(1).maybeSingle();
+  if (error) dbError(error);
+  if (!data) return {configured: false, connectivity: "not_configured" as const,
+    device: null, snapshot: null, reported_status: null};
+
+  const now = Date.now();
+  const last = data.last_seen_at ? Date.parse(data.last_seen_at) : 0;
+  const onlineSeconds = Math.min(300, Math.max(90, Number(process.env.ARUKA_ONLINE_SECONDS) || 100));
+  const staleSeconds = Math.max(onlineSeconds, Math.min(900, Number(process.env.ARUKA_STALE_SECONDS) || 240));
+  const age = now - last;
+  const connectivity = data.revoked_at || !last ? "offline" as const
+    : age <= onlineSeconds * 1000 ? "online" as const
+    : age <= staleSeconds * 1000 ? "stale" as const : "offline" as const;
+  const parsed = monitorSnapshotSchema.safeParse(data.monitor_snapshot);
+  const snapshot = parsed.success && data.monitor_received_at ? {
+    ...parsed.data,
+    received_at: data.monitor_received_at,
+    freshness: connectivity === "online" &&
+      now - Math.min(Date.parse(data.monitor_received_at), Date.parse(parsed.data.recorded_at)) <= onlineSeconds * 1000
+      ? "fresh" as const : "stale" as const,
+  } : null;
+  const legacy = snapshot ? null : await db.from("robot_events").select("timestamp,metadata")
+    .eq("device_id", data.id).eq("module", "network").eq("event_type", "device_status")
+    .order("timestamp", {ascending: false}).order("id", {ascending: false}).limit(1).maybeSingle();
+  if (legacy?.error) dbError(legacy.error);
+  const report = legacy?.data?.metadata;
+  const reportedStatus = snapshot ?? (legacy?.data && report && typeof report === "object" && !Array.isArray(report) ? {
+    recorded_at: legacy.data.timestamp,
+    mode: typeof report.mode === "string" ? report.mode : null,
+    wifi_ip: typeof report.wifi_ip === "string" ? report.wifi_ip : null,
+  } : null);
+  return {configured: true, connectivity, device: {name: data.device_name, last_seen_at: data.last_seen_at},
+    snapshot, reported_status: reportedStatus && {
+      recorded_at: reportedStatus.recorded_at, mode: reportedStatus.mode, wifi_ip: reportedStatus.wifi_ip,
+    }};
 }
 export async function latestTelemetry():Promise<RobotTelemetry|null>{
   const device=await primaryDevice();if(!device)return null;

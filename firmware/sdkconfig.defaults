@@ -5,8 +5,5 @@ CONFIG_BSP_LCD_DRAW_BUF_HEIGHT=10
 # English command recognition for touch-activated Voice Mode.
 CONFIG_SR_MN_EN_MULTINET6_QUANT=y
 
-# Phase 6D telemetry defaults for ESP32-S3-BOX-3-DOCK.
-CONFIG_ARUKA_DHT11_GPIO=21
-
 # TLS record buffers must not compete with Voice for internal contiguous memory.
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

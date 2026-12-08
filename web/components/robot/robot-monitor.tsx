@@ -1,50 +1,80 @@
 "use client";
-import { useMemo,useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { format,parseISO } from "date-fns";
-import { CartesianGrid,Line,LineChart,ResponsiveContainer,Tooltip,XAxis,YAxis } from "recharts";
-import { Activity,Droplets,Ruler,Thermometer,Wifi } from "lucide-react";
-import { api } from "@/lib/api/client";
-import type { LogLevel,RobotEvent,RobotTelemetry } from "@/types/domain";
 
-type Status={configured:boolean;connectivity:"not_configured"|"online"|"stale"|"offline";device:{name:string;last_seen_at:string|null}|null;last_telemetry_at:string|null;
-  last_attempt:(Pick<RobotTelemetry,"recorded_at"|"wifi_ip">&{sensor_valid:boolean})|null;
-  reported_status:{recorded_at:string;mode:string|null;wifi_ip:string|null}|null};
-const scheduleZone = "America/New_York";
-const scheduleTime = new Intl.DateTimeFormat("en-US", {
-  timeZone: scheduleZone, month: "short", day: "numeric", hour: "numeric",
-  minute: "2-digit", timeZoneName: "short",
-});
-const dateTime = (instant: string) => scheduleTime.format(new Date(instant));
-type Metric=keyof Pick<RobotTelemetry,"temperature_c"|"humidity_percent"|"distance_mm">;
-const metrics={temperature_c:{name:"Temperature",unit:"°C",source:"DHT11",Icon:Thermometer,color:"#a77e72"},humidity_percent:{name:"Humidity",unit:"% RH",source:"DHT11",Icon:Droplets,color:"#899bc2"},distance_mm:{name:"ToF Distance",unit:"mm",source:"VL53L1X",Icon:Ruler,color:"#89aa97"}} as const;
-const modules=["system","network","behavior","expression","voice","sensor","task","reward"];
-const visible=()=>typeof document!=="undefined"&&document.visibilityState==="visible";
-export function RobotMonitor(){
-  const [metric,setMetric]=useState<Metric>("temperature_c"),[range,setRange]=useState<24|168>(24),[level,setLevel]=useState<LogLevel|"ALL">("ALL"),[module,setModule]=useState("ALL"),[offset,setOffset]=useState(0);
-  const status=useQuery({queryKey:["robot","status"],queryFn:()=>api<Status>("/api/robot/status"),refetchInterval:()=>visible()?10000:false,refetchIntervalInBackground:false});
-  const latest=useQuery({queryKey:["robot","telemetry","latest"],queryFn:()=>api<RobotTelemetry|null>("/api/robot/telemetry/latest"),refetchInterval:()=>visible()?60000:false,refetchIntervalInBackground:false});
-  const history=useQuery({queryKey:["robot","telemetry","history",range],queryFn:()=>api<{items:RobotTelemetry[]}>(`/api/robot/telemetry/history?range=${range===24?"24h":"7d"}`),refetchInterval:()=>visible()?60000:false});
-  const events=useQuery({queryKey:["robot","events",level,module,offset],queryFn:()=>api<{items:RobotEvent[];has_more:boolean}>(`/api/robot/events?limit=50&offset=${offset}${level==="ALL"?"":`&level=${level}`}${module==="ALL"?"":`&module=${module}`}`),refetchInterval:()=>visible()?15000:false,refetchIntervalInBackground:false});
-  const latestRow=latest.data??null;
-  const chart=useMemo(()=> (history.data?.items??[]).map(row=>({...row,label:dateTime(row.recorded_at)})),[history.data]);
-  const device=status.data?.device;
-  const simulated=Boolean(device?.name.toLowerCase().includes("simulator"));
-  const upload=status.data?.last_telemetry_at??undefined;
-  const lastAttempt=status.data?.last_attempt;
-  const reported=status.data?.reported_status;
-  const ip=reported?.wifi_ip??lastAttempt?.wifi_ip;
-  const sampleTime=latestRow?.recorded_at;
-  const sampleStale=!!sampleTime && Math.max(status.dataUpdatedAt,latest.dataUpdatedAt)-Date.parse(sampleTime)>75*60_000;
-  const heading=status.isLoading?"Checking device…":status.isError?"Device status unavailable":status.data?.connectivity==="not_configured"?"No device registered":status.data?.connectivity==="online"?"Online":status.data?.connectivity==="stale"?"Stale connection":"Offline";
-  return <><div className="mb-7"><p className="mb-2 text-xs font-semibold uppercase tracking-[.2em] text-[#967a9b]">Aruka · {device?(simulated?"simulated device":"physical device"):"device monitor"}</p><h1 className="text-3xl font-semibold tracking-tight">Robot Monitor</h1><p className="quiet mt-2">{heading} · Last seen {device?.last_seen_at?dateTime(device.last_seen_at):"Unavailable"} · Last upload {upload?dateTime(upload):"No telemetry received"} · Schedule {scheduleZone}</p>{reported?.mode&&<p className="quiet mt-1">Last reported mode {reported.mode} · {dateTime(reported.recorded_at)}</p>}
-    {simulated&&<p className="mt-2 text-xs text-amber-700">Simulator data — not from a physical robot.</p>}{status.isError&&<button className="mt-2 text-sm underline" onClick={()=>void status.refetch()}>Retry status</button>}</div>
-    <div className="mb-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{(Object.keys(metrics) as Metric[]).map(key=>{const m=metrics[key],value=latestRow?.[key];return <section key={key} className="panel"><div className="flex items-center gap-2 text-sm text-muted-foreground"><m.Icon size={17} style={{color:m.color}}/>{m.name}</div><p className="mt-5 font-mono text-2xl font-semibold">{latest.isLoading?"Loading…":latest.isError?"Unavailable":value==null?"Sensor unavailable":<>{value}<span className="ml-1 text-sm font-normal text-muted-foreground">{m.unit}</span></>}</p><p className="mt-3 text-xs text-muted-foreground">{m.source}{key!=="distance_mm"&&sampleTime?` · ${sampleStale?"Stale sample":"Last valid sample"} ${dateTime(sampleTime)}`:""}{simulated?" · simulated":""}</p></section>})}<section className="panel"><div className="flex items-center gap-2 text-sm text-muted-foreground"><Wifi size={17} className="text-[#b59abb]"/>Wi-Fi IP Address</div><p className="mt-5 break-all font-mono text-xl font-semibold">{status.isLoading?"Loading…":ip??"Unavailable"}</p><p className="mt-3 text-xs text-muted-foreground">Last reported IP{status.data?.connectivity!=="online"?" · connection not current":""}{simulated?" · simulated":""}</p></section></div>
-    {lastAttempt&&!lastAttempt.sensor_valid&&<p className="quiet mb-4">Sensor read invalid at {dateTime(lastAttempt.recorded_at)}. Showing the last valid sample where available.</p>}
-    {latest.isError&&<p className="quiet mb-4" role="alert">Telemetry API error. <button className="underline" onClick={()=>void latest.refetch()}>Retry</button></p>}
-    <section className="panel mb-5"><div className="mb-6 flex flex-wrap items-center justify-between gap-3"><div><h2 className="flex items-center gap-2 text-lg font-semibold"><Activity size={19}/>Sensor history</h2><p className="quiet mt-1">Recorded telemetry snapshots; missing sensor readings appear as gaps.</p></div><div className="flex flex-wrap gap-2"><label className="sr-only" htmlFor="metric">Metric</label><select id="metric" className="field-control w-auto" value={metric} onChange={e=>setMetric(e.target.value as Metric)}>{(Object.keys(metrics) as Metric[]).map(k=><option key={k} value={k}>{metrics[k].name}</option>)}</select><label className="sr-only" htmlFor="range">Time range</label><select id="range" className="field-control w-auto" value={range} onChange={e=>setRange(Number(e.target.value) as 24|168)}><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option></select></div></div>
-      {history.isLoading?<p className="quiet py-12 text-center">Loading telemetry history…</p>:history.isError?<p className="quiet py-12 text-center">History unavailable. <button className="underline" onClick={()=>void history.refetch()}>Retry</button></p>:chart.length?<div className="h-72 w-full min-w-0" role="img" aria-label={`${metrics[metric].name} history for ${range} hours`}><ResponsiveContainer width="100%" height="100%"><LineChart data={chart} margin={{top:8,right:12,left:-22,bottom:4}}><CartesianGrid stroke="#ece9e5" vertical={false}/><XAxis dataKey="label" tick={{fontSize:11,fill:"#77747d"}} tickLine={false} interval={range===24?5:27}/><YAxis tick={{fontSize:11,fill:"#77747d"}} tickLine={false} domain={["auto","auto"]}/><Tooltip labelFormatter={(_,payload)=>payload?.[0]?.payload?.recorded_at?dateTime(payload[0].payload.recorded_at):""} formatter={value=>[`${value} ${metrics[metric].unit}`,metrics[metric].name]} contentStyle={{borderRadius:12,border:"1px solid #e7e4e0",fontSize:12}}/><Line type="monotone" dataKey={metric} stroke={metrics[metric].color} strokeWidth={2} dot={false} connectNulls={false} isAnimationActive={false}/></LineChart></ResponsiveContainer></div>:<p className="quiet py-12 text-center">No telemetry received for this period.</p>}</section>
-    <section className="panel"><div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Runtime logs</h2><p className="quiet mt-1">Device events, independent of hourly telemetry.</p></div><div className="flex gap-2"><label className="sr-only" htmlFor="level">Log level</label><select id="level" className="field-control w-auto" value={level} onChange={e=>{setLevel(e.target.value as LogLevel|"ALL");setOffset(0)}}><option value="ALL">All levels</option>{["DEBUG","INFO","WARN","ERROR"].map(x=><option key={x}>{x}</option>)}</select><label className="sr-only" htmlFor="module">Module</label><select id="module" className="field-control w-auto" value={module} onChange={e=>{setModule(e.target.value);setOffset(0)}}><option value="ALL">All modules</option>{modules.map(x=><option key={x}>{x}</option>)}</select></div></div>
-      <div className="max-h-80 overflow-auto rounded-xl border"><div className="min-w-[560px]">{events.isLoading?<p className="quiet p-8 text-center">Loading runtime logs…</p>:events.isError?<p className="quiet p-8 text-center">Logs unavailable. <button className="underline" onClick={()=>void events.refetch()}>Retry</button></p>:events.data?.items.length?events.data.items.map(e=><details key={e.id} className="border-b px-4 py-3 text-xs last:border-b-0 open:bg-[#fcfbfa]"><summary className="grid cursor-pointer list-none grid-cols-[110px_55px_105px_1fr] gap-3 font-mono"><time className="text-muted-foreground" dateTime={e.timestamp}>{format(parseISO(e.timestamp),"MMM d HH:mm:ss")}</time><span className={e.level==="ERROR"?"text-red-700":e.level==="WARN"?"text-amber-700":"text-muted-foreground"}>{e.level}</span><span>{e.module}</span><span className="font-sans text-sm">{e.message}</span></summary>{e.metadata&&<pre className="mt-3 overflow-auto pl-3 text-muted-foreground">{JSON.stringify(e.metadata,null,2)}</pre>}</details>):<p className="quiet p-8 text-center">No runtime logs match these filters.</p>}</div></div><div className="mt-3 flex justify-end gap-3"><button className="text-sm underline disabled:opacity-40" disabled={!offset} onClick={()=>setOffset(Math.max(0,offset-50))}>Newer</button><button className="text-sm underline disabled:opacity-40" disabled={!events.data?.has_more} onClick={()=>setOffset(offset+50)}>Older</button></div>
-    </section></>;
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "@/lib/api/client";
+import type { MonitorSnapshot } from "@/lib/device/validation";
+
+type Status = {
+  snapshot: (MonitorSnapshot & {freshness: "fresh" | "stale"}) | null;
+};
+
+const components = [
+  ["camera", "Camera"],
+  ["object_detector", "Object Detector"],
+  ["vl53l5cx", "VL53L5CX"],
+  ["rgb", "RGB LED"],
+  ["pan_servo", "Pan Servo"],
+  ["tilt_servo", "Tilt Servo"],
+  ["mcp23017", "MCP23017"],
+  ["pca9685", "PCA9685"],
+  ["chassis_motor_controller", "Chassis Motor Controller"],
+] as const;
+
+function ModuleStatus({label, on}: {label: string; on: boolean}) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-3 text-sm">
+      <dt>{label}</dt>
+      <dd className="flex items-center gap-2 text-muted-foreground">
+        <span aria-hidden="true" className={`size-2 rounded-full ${on ? "bg-emerald-500" : "bg-red-500"}`} />
+        {on ? "On" : "Off"}
+      </dd>
+    </div>
+  );
+}
+
+export function RobotMonitor() {
+  const [clock, setClock] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const status = useQuery({
+    queryKey: ["robot", "status"],
+    queryFn: () => api<Status>("/api/robot/status"),
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+  });
+  const snapshot = status.data?.snapshot;
+  // React Query can pause refetches when the browser loses connectivity.
+  const fresh = !status.isError && clock - status.dataUpdatedAt <= 30000
+    && snapshot?.freshness === "fresh" ? snapshot : null;
+
+  return (
+    <>
+      <h1 className="mb-7 text-3xl font-semibold tracking-tight">Robot Monitor</h1>
+      <section className="panel max-w-xl" aria-label="Module status">
+        {status.isPending ? (
+          <p role="status" className="quiet text-sm">Checking device…</p>
+        ) : (
+          <>
+            {!fresh && (
+              <p role="status" className="quiet mb-2 text-sm">
+                No recent device report. Off means the module is currently unconfirmed.
+              </p>
+            )}
+            {fresh?.simulated && <p className="mb-2 text-sm text-amber-700">Simulated device</p>}
+            <dl className="divide-y">
+              <ModuleStatus label="Wi-Fi" on={fresh?.wifi_state === "CONNECTED"} />
+              {components.map(([key, label]) => {
+                const state = fresh?.components?.[key];
+                return <ModuleStatus key={key} label={label} on={state === "READY" || state === "ACTIVE"} />;
+              })}
+            </dl>
+          </>
+        )}
+      </section>
+    </>
+  );
 }

@@ -1,6 +1,7 @@
 #include "network.h"
 #include "hourly_schedule.h"
 #include "voice_api.h"
+#include "system/diagnostics.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -13,7 +14,6 @@
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
-#include "esp_random.h"
 #include "esp_netif.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
@@ -30,17 +30,10 @@
 #include "mode_manager/mode_manager.h"
 
 #include "net_config.h"
-#include "sdkconfig.h"
-
-#define ARUKA_TELEMETRY_TEST_ACTIVE (CONFIG_ARUKA_TELEMETRY_TEST_RUN > 0)
-#include "sensor/dht11.h"
 
 #define WIFI_READY_BIT BIT0
 #define NETWORK_WORKER_ENABLED_BIT BIT1
 #define SNTP_SYNCED_BIT BIT2
-#define STATUS_PATH "/api/device/events"
-#define TELEMETRY_PATH "/api/device/telemetry"
-#define TELEMETRY_MAX_ATTEMPTS 3
 #define HTTP_TIMEOUT_MS 10000
 #define HTTP_RESPONSE_MAX 4096
 #define PROBE_PATH "/api/device/points/balance"
@@ -106,6 +99,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
     esp_err_t reconnect = esp_wifi_connect();
     if (reconnect != ESP_OK) ESP_LOGW(TAG, "Reconnect request failed: %s", esp_err_to_name(reconnect));
     ESP_LOGW(TAG, "Wi-Fi disconnected; reconnecting");
+    aruka_diag_event("WARN", "network", "wifi_lost", "Wi-Fi disconnected");
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     s_state = ARUKA_NET_CONNECTED;
     s_connect_timeout_reported = false;
@@ -113,6 +107,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
     xEventGroupSetBits(s_events, WIFI_READY_BIT);
     start_sntp_once();
     ESP_LOGI(TAG, "Wi-Fi acquired an IP address");
+    aruka_diag_event("INFO", "network", "wifi_ip", "Wi-Fi acquired an IP address");
   }
 }
 
@@ -170,6 +165,7 @@ esp_err_t aruka_https_request(aruka_http_method_t method, const char *path,
   esp_http_client_handle_t client = esp_http_client_init(&config);
   if (!client) {
     network_diag("http init failed");
+    aruka_diag_event("ERROR", "network", "allocation_failure", "HTTPS client allocation failed");
     xSemaphoreGive(s_http_lock);
     return ESP_ERR_NO_MEM;
   }
@@ -302,211 +298,10 @@ static bool poll_reminder_commands(time_t hour) {
   return false;
 }
 
-typedef struct {
-  int64_t hour;
-  char utc[24];
-  char body[192];
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-  unsigned test_group;
-#endif
-} telemetry_record_t;
-
-typedef struct {
-  telemetry_record_t record;
-  int64_t next_attempt_us;
-  time_t sample_hour;
-  unsigned attempts;
-  unsigned sensor_attempts;
-  bool loaded;
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-  time_t first_test_slot;
-#endif
-} telemetry_t;
-
-static time_t telemetry_key(time_t now) {
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-  return aruka_telemetry_test_key(now);
-#else
-  return aruka_hour_key(now);
-#endif
-}
-
-static esp_err_t telemetry_journal(telemetry_record_t *record, bool write) {
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-  char key[16];
-  snprintf(key, sizeof(key), "test_%u", (unsigned)CONFIG_ARUKA_TELEMETRY_TEST_RUN);
-#else
-  const char *key = "telemetry_v1";
-#endif
-  nvs_handle_t handle;
-  esp_err_t err = nvs_open("aruka_hourly", write ? NVS_READWRITE : NVS_READONLY, &handle);
-  if (err == ESP_ERR_NVS_NOT_FOUND && !write) return ESP_OK;
-  if (err != ESP_OK) return err;
-  if (write) {
-    err = nvs_set_blob(handle, key, record, sizeof(*record));
-    if (err == ESP_OK) err = nvs_commit(handle);
-  } else {
-    size_t size = sizeof(*record);
-    err = nvs_get_blob(handle, key, record, &size);
-    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-    else if (err == ESP_OK && (size != sizeof(*record) ||
-             record->utc[sizeof(record->utc) - 1] ||
-             record->body[sizeof(record->body) - 1]))
-      err = ESP_ERR_INVALID_SIZE;
-  }
-  nvs_close(handle);
-  return err;
-}
-
-static bool telemetry_has_headroom(void) {
-  aruka_mode_state_t mode = aruka_mode_manager_state();
+static bool monitor_has_headroom(void) {
   const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-  return mode != ARUKA_MODE_BOOT && mode != ARUKA_MODE_ACTIVATING &&
-         mode != ARUKA_MODE_RELEASING &&
-         heap_caps_get_free_size(internal) >= 32 * 1024 &&
+  return heap_caps_get_free_size(internal) >= 32 * 1024 &&
          heap_caps_get_largest_free_block(internal) >= 12 * 1024;
-}
-
-static void format_tenths(char *out, size_t capacity, int value) {
-  int magnitude = value < 0 ? -value : value;
-  snprintf(out, capacity, "%s%d.%d", value < 0 ? "-" : "",
-           magnitude / 10, magnitude % 10);
-}
-
-static bool prepare_telemetry(telemetry_record_t *record, bool final_sensor_attempt) {
-  const int pin = CONFIG_ARUKA_DHT11_GPIO;
-  char temperature[12] = "null";
-  char humidity[12] = "null";
-  char ip[16];
-  char json_ip[18] = "null";
-  aruka_dht11_sample_t sample;
-  esp_err_t sensor_err = ESP_ERR_NOT_SUPPORTED;
-  // Only documented dock pins without a fixed BSP peripheral assignment.
-  if (pin == 21 || pin == 38 || pin == 39) sensor_err = aruka_dht11_read(pin, &sample);
-  if (sensor_err == ESP_OK) {
-    format_tenths(temperature, sizeof(temperature), sample.temperature_tenths);
-    format_tenths(humidity, sizeof(humidity), (int)sample.humidity_tenths);
-  }
-  if (aruka_network_get_ip(ip, sizeof(ip)) == ESP_OK && strcmp(ip, "0.0.0.0") != 0)
-    snprintf(json_ip, sizeof(json_ip), "\"%s\"", ip);
-  if (aruka_network_get_utc(record->utc, sizeof(record->utc)) != ESP_OK)
-    return false;
-  ESP_LOGI(TAG, "Telemetry sample UTC=%s GPIO=%d temperature_c=%s humidity_percent=%s sensor=%s",
-           record->utc, pin, temperature, humidity, esp_err_to_name(sensor_err));
-  if (sensor_err != ESP_OK && !final_sensor_attempt) return false;
-  int used = snprintf(record->body, sizeof(record->body),
-      "{\"temperature_c\":%s,\"humidity_percent\":%s,\"wifi_ip\":%s,"
-      "\"distance_mm\":null,\"recorded_at\":\"%s\"}",
-      temperature, humidity, json_ip, record->utc);
-  return used > 0 && used < sizeof(record->body);
-}
-
-static void service_telemetry(telemetry_t *telemetry, time_t hour) {
-  const int64_t now = esp_timer_get_time();
-  if (now < 2500000 || now < telemetry->next_attempt_us || !telemetry_has_headroom())
-    return;
-  telemetry_record_t *record = &telemetry->record;
-  if (!telemetry->loaded) {
-    esp_err_t err = telemetry_journal(record, false);
-    if (err != ESP_OK) {
-      ESP_LOGE(TAG, "Hourly telemetry journal read: %s", esp_err_to_name(err));
-      telemetry->next_attempt_us = now + 30000000;
-      return;
-    }
-    telemetry->loaded = true;
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-    // A fresh run starts at the next full 30-second boundary.
-    telemetry->first_test_slot = hour + ARUKA_TELEMETRY_TEST_PERIOD;
-#endif
-  }
-  if (record->hour > hour) return; // Clock stepped backward.
-  if (record->hour < hour) {
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-    if (!aruka_telemetry_test_can_sample(record->hour, hour, record->test_group) ||
-        (!record->test_group && hour < telemetry->first_test_slot))
-      return;
-#endif
-    if (telemetry->sample_hour != hour) {
-      telemetry->sample_hour = hour;
-      telemetry->sensor_attempts = 0;
-    }
-    telemetry_record_t sample = {.hour = hour};
-    network_diag("before telemetry sample");
-    if (!prepare_telemetry(&sample, ++telemetry->sensor_attempts >= 3)) {
-      telemetry->next_attempt_us = now + 3000000;
-      return;
-    }
-    if (telemetry_key(time(NULL)) != hour) return;
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-    sample.test_group = record->test_group + 1;
-#endif
-    esp_err_t err = telemetry_journal(&sample, true);
-    if (err != ESP_OK) {
-      ESP_LOGE(TAG, "Hourly telemetry journal write: %s", esp_err_to_name(err));
-      telemetry->next_attempt_us = now + 30000000;
-      return;
-    }
-    *record = sample;
-    telemetry->attempts = 0;
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-    ESP_LOGI(TAG, "M3 test run=%u group=%u/%u slot=%lld sample=%s",
-             (unsigned)CONFIG_ARUKA_TELEMETRY_TEST_RUN, record->test_group,
-             ARUKA_TELEMETRY_TEST_GROUPS, (long long)hour, record->utc);
-#else
-    ESP_LOGI(TAG, "Queued hourly sample hour=%lld timestamp=%s", (long long)hour, record->utc);
-#endif
-  }
-  if (!record->body[0] || telemetry_key(time(NULL)) != hour) return;
-  ++telemetry->attempts;
-  esp_err_t err = aruka_https_request(ARUKA_HTTP_POST, TELEMETRY_PATH,
-                                     record->body, s_worker_response);
-  int status = s_worker_response->status_code;
-  const bool accepted = err == ESP_OK && status >= 200 && status < 300;
-  const bool retryable = err != ESP_OK || status == 408 || status == 429 || status >= 500;
-  ESP_LOGI(TAG, "Telemetry slot=%lld sample=%s HTTP=%d transport=%s attempt=%u",
-           (long long)hour, record->utc, status, esp_err_to_name(err), telemetry->attempts);
-  const bool finished = accepted || !retryable || telemetry->attempts >= TELEMETRY_MAX_ATTEMPTS;
-  if (finished) {
-    // A lost acknowledgement or interrupted commit replays the same recorded_at.
-    record->body[0] = '\0';
-    esp_err_t err = telemetry_journal(record, true);
-    if (err != ESP_OK)
-      ESP_LOGE(TAG, "Hourly telemetry terminal journal write: %s", esp_err_to_name(err));
-#if ARUKA_TELEMETRY_TEST_ACTIVE
-    if (record->test_group == ARUKA_TELEMETRY_TEST_GROUPS)
-      ESP_LOGI(TAG, "M3 test run=%u finished group=%u/%u final_upload=%s",
-               (unsigned)CONFIG_ARUKA_TELEMETRY_TEST_RUN, record->test_group,
-               ARUKA_TELEMETRY_TEST_GROUPS, accepted ? "accepted" : "failed");
-#endif
-  } else {
-    telemetry->next_attempt_us = esp_timer_get_time() +
-                                (telemetry->attempts == 1 ? 5000000LL : 30000000LL);
-  }
-}
-
-static bool report_device_status(aruka_mode_state_t mode) {
-  static const char *const modes[] = {
-    "BOOT", "IDLE", "ACTIVATING", "VOICE_ACTIVE", "AUDIO_ONLY", "VISION_ACTIVE", "RELEASING",
-  };
-  char ip[16], utc[24], body[384];
-  if (aruka_network_get_ip(ip, sizeof(ip)) != ESP_OK || !strcmp(ip, "0.0.0.0") ||
-      aruka_network_get_utc(utc, sizeof(utc)) != ESP_OK ||
-      (unsigned)mode >= sizeof(modes) / sizeof(*modes))
-    return false;
-  uint32_t a = esp_random(), b = esp_random(), c = esp_random(), d = esp_random();
-  int used = snprintf(body, sizeof(body),
-      "{\"events\":[{\"event_id\":\"%08lx-%04lx-%04lx-%04lx-%04lx%08lx\","
-      "\"timestamp\":\"%s\",\"level\":\"INFO\",\"module\":\"network\","
-      "\"event_type\":\"device_status\",\"message\":\"Device status\","
-      "\"metadata\":{\"wifi_ip\":\"%s\",\"mode\":\"%s\"}}]}",
-      (unsigned long)a, (unsigned long)(b >> 16), (unsigned long)((b & 0xfff) | 0x4000),
-      (unsigned long)(((c >> 16) & 0x3fff) | 0x8000), (unsigned long)(c & 0xffff),
-      (unsigned long)d, utc, ip, modes[mode]);
-  if (used < 0 || used >= sizeof(body)) return false;
-  esp_err_t err = aruka_https_request(ARUKA_HTTP_POST, STATUS_PATH, body, s_worker_response);
-  int status = s_worker_response->status_code;
-  ESP_LOGI(TAG, "Device status mode=%s HTTP=%d transport=%s", modes[mode], status, esp_err_to_name(err));
-  return err == ESP_OK && status >= 200 && status < 300;
 }
 
 static void network_worker(void *arg) {
@@ -515,19 +310,17 @@ static void network_worker(void *arg) {
   size_t attempt = 0;
   bool probe_done = false;
   bool time_reported = false;
-  telemetry_t telemetry = {0};
   time_t last_command_hour = 0, command_attempt_hour = 0;
   int64_t next_command_attempt_us = 0;
   uint32_t ip_generation = 0, reported_ip_generation = 0;
   aruka_mode_state_t reported_mode = ARUKA_MODE_BOOT;
-  int64_t next_status_attempt_us = 0;
+  int64_t next_status_attempt_us = 0, status_heartbeat_us = 0;
   TickType_t next_probe = 0;
   setenv("TZ", ARUKA_SCHEDULE_TZ, 1);
   tzset();
   network_diag("worker start");
   while (true) {
     if (aruka_voice_api_service(s_worker_response)) continue;
-    if (!s_display_ready) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     if (s_state != ARUKA_NET_CONNECTED) {
       static TickType_t first_wait;
       if (first_wait == 0) first_wait = xTaskGetTickCount();
@@ -535,6 +328,7 @@ static void network_worker(void *arg) {
           xTaskGetTickCount() - first_wait >= pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS)) {
         ESP_LOGW(TAG, "Wi-Fi connection timed out; retries continue without reboot");
         s_connect_timeout_reported = true;
+        aruka_diag_event("WARN", "network", "wifi_timeout", "Wi-Fi connection timed out");
       }
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
@@ -551,6 +345,7 @@ static void network_worker(void *arg) {
       if (aruka_network_get_utc(utc, sizeof(utc)) == ESP_OK) {
         ESP_LOGI(TAG, "SNTP synchronized (UTC %s)", utc);
         time_reported = true;
+        aruka_diag_event("INFO", "network", "sntp_sync", "SNTP synchronized");
       }
     }
     if (ARUKA_DEVICE_TOKEN[0] == '\0' || ARUKA_API_BASE_URL[0] == '\0') {
@@ -570,10 +365,10 @@ static void network_worker(void *arg) {
     if (generation != ip_generation) {
       ip_generation = generation;
       next_probe = now;
-      next_status_attempt_us = 0;
+      status_heartbeat_us = 0;
     }
     time_t hour = aruka_hour_key(time(NULL));
-    if (hour > last_command_hour && mode == ARUKA_MODE_IDLE && s_receipt_loaded && !s_receipt.id[0]) {
+    if (s_display_ready && hour > last_command_hour && mode == ARUKA_MODE_IDLE && s_receipt_loaded && !s_receipt.id[0]) {
       if (hour > command_attempt_hour) {
         command_attempt_hour = hour;
         next_command_attempt_us = 0;
@@ -594,23 +389,27 @@ static void network_worker(void *arg) {
         next_probe = xTaskGetTickCount() + pdMS_TO_TICKS(60000);
       } else {
         ESP_LOGW(TAG, "HTTPS probe failed (transport=%s, HTTP=%d)", esp_err_to_name(err), s_worker_response->status_code);
+        aruka_diag_event("WARN", "network", "api_failure", "Authenticated API probe failed");
         uint32_t delay = backoff_seconds[attempt < 7 ? attempt : 6];
         if (attempt < 6) attempt++;
         next_probe = xTaskGetTickCount() + pdMS_TO_TICKS(delay * 1000);
       }
     }
     if (aruka_voice_api_pending()) continue;
-    service_telemetry(&telemetry, telemetry_key(time(NULL)));
-    if (aruka_voice_api_pending()) continue;
     mode = aruka_mode_manager_state();
-    if ((generation != reported_ip_generation || mode != reported_mode) &&
-        esp_timer_get_time() >= next_status_attempt_us && telemetry_has_headroom()) {
-      bool sent = report_device_status(mode);
+    int64_t now_us = esp_timer_get_time();
+    if (mode != ARUKA_MODE_ACTIVATING && mode != ARUKA_MODE_RELEASING &&
+        now_us >= next_status_attempt_us && monitor_has_headroom() &&
+        (now_us >= status_heartbeat_us || generation != reported_ip_generation ||
+         mode != reported_mode || aruka_diag_pending())) {
+      bool sent = aruka_diag_publish(mode, s_worker_response);
+      now_us = esp_timer_get_time();
       if (sent) {
         reported_ip_generation = generation;
         reported_mode = mode;
+        status_heartbeat_us = now_us + 60000000;
       }
-      next_status_attempt_us = esp_timer_get_time() + (sent ? 2000000 : 30000000);
+      next_status_attempt_us = now_us + (sent ? 15000000 : 30000000);
     }
     vTaskDelay(pdMS_TO_TICKS(100));
   }

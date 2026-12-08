@@ -22,6 +22,7 @@ void app_main(void) {
 #endif
   ESP_LOGI(TAG, "Starting Aruka...");
   aruka_log_memory("startup");
+  aruka_diag_event("INFO", "system", "boot", "Firmware boot");
   // Lightweight boot: start networking first, then display and manager. No
   // audio, AFE, WakeNet, or MultiNet allocations occur during boot.
   esp_err_t net_ret = aruka_network_start();
@@ -31,10 +32,14 @@ void app_main(void) {
   esp_err_t display_ret = aruka_expression_init();
   if (display_ret != ESP_OK) {
     ESP_LOGE(TAG, "Display initialization failed: %s", esp_err_to_name(display_ret));
+    aruka_diag_event("ERROR", "expression", "hardware_init_failure", "LCD or touch initialization failed");
+  } else {
+    aruka_diag_event("INFO", "expression", "display_init", "LCD and touch initialized");
   }
   esp_err_t mode_ret = aruka_mode_manager_start();
   if (mode_ret != ESP_OK) {
     ESP_LOGE(TAG, "Mode Manager unavailable: %s", esp_err_to_name(mode_ret));
+    aruka_diag_event("ERROR", "system", "mode_init_failure", "Mode Manager initialization failed");
   }
   if (net_ret == ESP_OK) {
     aruka_network_set_display_ready(display_ret == ESP_OK);

@@ -22,7 +22,39 @@ const eventSchema=z.strictObject({
     ||/"[^"\n]*(token|password|secret|credential|api.?key)[^"\n]*"\s*:/i.test(metadataText)
     ||/(aru_[A-Za-z0-9_-]{30,}|sb_secret_[A-Za-z0-9_-]+|password\s*[=:])/i.test(`${event.message} ${metadataText}`))ctx.addIssue({code:"custom",message:"Secrets must not be logged."});
 });
-export const eventsSchema=z.strictObject({events:z.array(eventSchema).min(1).max(50)});
+const counter = z.number().int().min(0).max(0xffffffff);
+const componentState = z.enum(["OFF", "NOT RUN", "INITIALIZING", "READY", "ACTIVE", "BLOCKED", "FAULT"]);
+export const monitorSnapshotSchema = z.strictObject({
+  version: z.literal(1),
+  recorded_at: timestamp,
+  boot_id: z.uuid(),
+  sequence: counter.min(1),
+  build_id: z.string().regex(/^[0-9a-f]{16}$/),
+  simulated: z.boolean(),
+  wifi_state: z.literal("CONNECTED"),
+  wifi_ip: z.string().refine(v => isIP(v) === 4 && v !== "0.0.0.0", "Expected an acquired IPv4 address"),
+  mode: z.enum(["BOOT", "IDLE", "ACTIVATING", "VOICE_ACTIVE", "AUDIO_ONLY", "VISION_ACTIVE", "RELEASING"]),
+  dropped_events: counter,
+  resources: z.strictObject({
+    internal_free: counter,
+    internal_largest: counter,
+    dma_free: counter,
+    dma_largest: counter,
+    psram_free: counter,
+    internal_min_free: counter,
+    network_stack_hwm: counter,
+    mode_stack_hwm: counter,
+  }),
+  components: z.partialRecord(z.enum([
+    "camera", "object_detector", "vl53l5cx", "rgb", "pan_servo", "tilt_servo",
+    "mcp23017", "pca9685", "chassis_motor_controller",
+  ]), componentState).optional(),
+});
+// Keep the original events-only shape for existing device clients.
+const legacyEventsSchema = z.strictObject({events: z.array(eventSchema).min(1).max(50)});
+const monitorEventsSchema = z.strictObject({snapshot: monitorSnapshotSchema, events: z.array(eventSchema).max(8)});
+export const eventsSchema = z.union([legacyEventsSchema, monitorEventsSchema]);
+export type MonitorSnapshot = z.infer<typeof monitorSnapshotSchema>;
 export const commandIdSchema=z.uuid();
 export const commandResultSchema=z.strictObject({status:z.enum(["executed","failed"]),result:z.record(z.string(),z.unknown()).default({})}).superRefine((value,ctx)=>{
   const serialized=JSON.stringify(value.result);

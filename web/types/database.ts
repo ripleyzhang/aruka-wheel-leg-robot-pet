@@ -152,6 +152,8 @@ export type Database = {
           device_token_hash: string | null
           id: string
           last_seen_at: string | null
+          monitor_received_at: string | null
+          monitor_snapshot: Json | null
           revoked_at: string | null
         }
         Insert: {
@@ -160,6 +162,8 @@ export type Database = {
           device_token_hash?: string | null
           id?: string
           last_seen_at?: string | null
+          monitor_received_at?: string | null
+          monitor_snapshot?: Json | null
           revoked_at?: string | null
         }
         Update: {
@@ -168,6 +172,8 @@ export type Database = {
           device_token_hash?: string | null
           id?: string
           last_seen_at?: string | null
+          monitor_received_at?: string | null
+          monitor_snapshot?: Json | null
           revoked_at?: string | null
         }
         Relationships: []

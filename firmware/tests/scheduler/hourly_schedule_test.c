@@ -25,15 +25,4 @@ int main(void)
     check(1793511000, 1793509200, 1, 1);
     check(1793514600, 1793512800, 1, 0);
     assert(aruka_hour_key(1793512800) > aruka_hour_key(1793512799));
-    const time_t first = 1793512800;
-    time_t previous = first - 30;
-    for (unsigned group = 0; group < 30; ++group) {
-        time_t slot = aruka_telemetry_test_key(first + group * 30 + 12);
-        assert(slot == first + group * 30);
-        assert(aruka_telemetry_test_can_sample(previous, slot, group));
-        assert(!aruka_telemetry_test_can_sample(slot, slot, group + 1));
-        assert(!aruka_telemetry_test_can_sample(slot, previous, group + 1));
-        previous = slot;
-    }
-    assert(!aruka_telemetry_test_can_sample(previous, previous + 30, 30));
 }

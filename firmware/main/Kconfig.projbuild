@@ -1,24 +1,3 @@
-menu "Aruka environmental telemetry"
-    config ARUKA_DHT11_GPIO
-        int "DHT11 data GPIO (-1 disables sensor reads)"
-        range -1 48
-        default 21
-        help
-            ESP32-S3-BOX-3-DOCK default: J2 GPIO21 (BSP PMOD1 IO5).
-            GPIO38 and GPIO39 are supported alternatives on the same dock
-            when their pins are free and external JTAG is not in use.
-            Other values are treated as unavailable. Use a 3.3 V pull-up.
-
-    config ARUKA_TELEMETRY_TEST_RUN
-        int "30-second telemetry test run ID (0 disables)"
-        range 0 9999
-        default 0
-        help
-            A nonzero ID enables up to 30 groups at 30-second UTC boundaries.
-            Use a test backend and a new ID for each run. Progress survives
-            reboot and is isolated from the normal hourly journal.
-endmenu
-
 config ARUKA_TOF_BENCH
     bool "Enable stationary Explore ToF diagnostics"
     default n
@@ -36,9 +15,17 @@ config ARUKA_MOTOR_BENCH
         H5 pin map. Use only with verified wiring, STBY pull-down,
         an accessible power cutoff, and the wheel secured off the ground.
 
+config ARUKA_CAMERA_BENCH
+    bool "Enable U1 stationary camera preview"
+    depends on SPIRAM && !ARUKA_TOF_BENCH && !ARUKA_MOTOR_BENCH
+    default n
+    help
+        Capture C270 MJPEG and preview it on the LCD on demand in Explore.
+
 config ARUKA_VISION_BENCH
     bool "Enable H8 stationary camera detection"
     depends on SPIRAM && !ARUKA_TOF_BENCH && !ARUKA_MOTOR_BENCH
+    depends on !ARUKA_CAMERA_BENCH
     select FLASH_COCO_DETECT_YOLO11N_320_S8_V1
     default n
     help

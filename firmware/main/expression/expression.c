@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 #include "esp_heap_caps.h"
 #include "explore/vision.h"
 #endif
@@ -16,7 +16,7 @@
 #include "mode_manager/mode_manager.h"
 #include "esp_log.h"
 #include "lvgl.h"
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 #include "src/misc/cache/instance/lv_image_cache.h"
 #endif
 
@@ -36,7 +36,7 @@ static lv_obj_t *s_voice_button;
 static lv_obj_t *s_explore_button;
 static lv_obj_t *s_exit_button;
 static lv_obj_t *s_stop_button;
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 enum { PREVIEW_WIDTH = 200, PREVIEW_HEIGHT = 150 };
 static lv_obj_t *s_vision_canvas;
 static uint8_t *s_vision_pixels;
@@ -104,7 +104,7 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
   bool idle = state == ARUKA_UI_IDLE;
   bool voice = state == ARUKA_UI_VOICE_ACTIVE;
   bool vision = state == ARUKA_UI_VISION_ACTIVE;
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
   set_hidden(s_face, vision);
   if (!vision && s_vision_canvas) {
     lv_image_cache_drop(lv_canvas_get_draw_buf(s_vision_canvas));
@@ -167,7 +167,7 @@ esp_err_t aruka_expression_show_explore_message(const char *message) {
   return update_mode_ui(ARUKA_UI_VISION_ACTIVE, message);
 }
 
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 esp_err_t aruka_expression_show_camera_frame(const char *message,
                                              const uint16_t *pixels,
                                              bool show_preview) {
@@ -210,10 +210,17 @@ esp_err_t aruka_expression_show_camera_frame(const char *message,
   }
   if (pixels && !s_vision_canvas) {
     lv_label_set_text_fmt(s_mode_status, "%s | No preview RAM", message);
+#if CONFIG_ARUKA_CAMERA_BENCH
+    aruka_diag_event("ERROR", "sensor", "camera_preview", "U1 LCD preview allocation failed");
+#endif
   } else if (strcmp(lv_label_get_text(s_mode_status), message) != 0) {
     lv_label_set_text(s_mode_status, message);
   }
+#if CONFIG_ARUKA_CAMERA_BENCH
+  set_hidden(s_mode_status, show_preview && s_vision_canvas);
+#else
   set_hidden(s_mode_status, false);
+#endif
   bsp_display_unlock();
   return ESP_OK;
 }
