@@ -1,5 +1,5 @@
 #include "network.h"
-#include "hourly_schedule.h"
+#include "reminder_schedule.h"
 #include "voice_api.h"
 #include "system/diagnostics.h"
 
@@ -255,8 +255,8 @@ static bool reminder_response(const aruka_http_response_t *response, const char 
   return valid;
 }
 
-// True means the current hour's queue is empty. A granted item is drained before the next poll.
-static bool poll_reminder_commands(time_t hour) {
+// True means the current slot's queue is empty. A granted item is drained before the next poll.
+static bool poll_reminder_commands(time_t slot) {
   aruka_http_response_t *response = s_worker_response;
   if (aruka_https_request(ARUKA_HTTP_GET, COMMANDS_PATH, NULL, response) != ESP_OK ||
       response->status_code != 200) return false;
@@ -271,12 +271,12 @@ static bool poll_reminder_commands(time_t hour) {
   cJSON *title = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(command, "payload"), "title");
   if (cJSON_IsString(id) && strlen(id->valuestring) == 36 &&
       cJSON_IsString(type) && strcmp(type->valuestring, "TASK_REMINDER") == 0 &&
-      aruka_mode_manager_state() == ARUKA_MODE_IDLE && aruka_hour_key(time(NULL)) == hour) {
+      aruka_mode_manager_state() == ARUKA_MODE_IDLE && aruka_reminder_slot_key(time(NULL)) == slot) {
     char path[96];
     snprintf(path, sizeof(path), "/api/device/commands/%s/ack", id->valuestring);
     if (aruka_https_request(ARUKA_HTTP_POST, path, NULL, response) == ESP_OK &&
         response->status_code == 200 && reminder_response(response, id->valuestring, false) &&
-        aruka_mode_manager_state() == ARUKA_MODE_IDLE && aruka_hour_key(time(NULL)) == hour) {
+        aruka_mode_manager_state() == ARUKA_MODE_IDLE && aruka_reminder_slot_key(time(NULL)) == slot) {
       snprintf(path, sizeof(path), "/api/device/commands/%s/ack?phase=start", id->valuestring);
       if (aruka_https_request(ARUKA_HTTP_POST, path, NULL, response) == ESP_OK &&
           response->status_code == 200 && reminder_response(response, id->valuestring, true)) {
@@ -285,9 +285,9 @@ static bool poll_reminder_commands(time_t hour) {
         s_receipt = receipt;
         s_result_retry_us = 0;
         if (reminder_journal(&receipt, true) == ESP_OK &&
-            aruka_hour_key(time(NULL)) == hour && aruka_mode_manager_state() == ARUKA_MODE_IDLE) {
+            aruka_reminder_slot_key(time(NULL)) == slot && aruka_mode_manager_state() == ARUKA_MODE_IDLE) {
           aruka_mode_manager_set_reminder_title(cJSON_IsString(title) ? title->valuestring : "Task reminder");
-          aruka_mode_manager_set_reminder_deadline(hour + 3600);
+          aruka_mode_manager_set_reminder_deadline(slot + ARUKA_REMINDER_SLOT_SECONDS);
           s_reminder_playing = aruka_mode_manager_post(ARUKA_MODE_EVENT_REMINDER) == ESP_OK;
         }
         if (!s_reminder_playing) s_receipt.outcome = 2;
@@ -310,7 +310,7 @@ static void network_worker(void *arg) {
   size_t attempt = 0;
   bool probe_done = false;
   bool time_reported = false;
-  time_t last_command_hour = 0, command_attempt_hour = 0;
+  time_t last_command_slot = 0, command_attempt_slot = 0;
   int64_t next_command_attempt_us = 0;
   uint32_t ip_generation = 0, reported_ip_generation = 0;
   aruka_mode_state_t reported_mode = ARUKA_MODE_BOOT;
@@ -367,15 +367,15 @@ static void network_worker(void *arg) {
       next_probe = now;
       status_heartbeat_us = 0;
     }
-    time_t hour = aruka_hour_key(time(NULL));
-    if (s_display_ready && hour > last_command_hour && mode == ARUKA_MODE_IDLE && s_receipt_loaded && !s_receipt.id[0]) {
-      if (hour > command_attempt_hour) {
-        command_attempt_hour = hour;
+    time_t slot = aruka_reminder_slot_key(time(NULL));
+    if (s_display_ready && slot > last_command_slot && mode == ARUKA_MODE_IDLE && s_receipt_loaded && !s_receipt.id[0]) {
+      if (slot > command_attempt_slot) {
+        command_attempt_slot = slot;
         next_command_attempt_us = 0;
       }
-      if (hour == command_attempt_hour && esp_timer_get_time() >= next_command_attempt_us) {
-        ESP_LOGI(TAG, "Hourly reminder discovery hour=%lld", (long long)hour);
-        if (poll_reminder_commands(hour)) last_command_hour = hour;
+      if (slot == command_attempt_slot && esp_timer_get_time() >= next_command_attempt_us) {
+        ESP_LOGI(TAG, "Half-hour reminder discovery slot=%lld", (long long)slot);
+        if (poll_reminder_commands(slot)) last_command_slot = slot;
         else next_command_attempt_us = esp_timer_get_time() + (s_receipt.id[0] ? 0 : 5000000);
       }
     }

@@ -185,7 +185,7 @@ esp_err_t aruka_audio_player_init(void) {
         .sample_rate = 16000, .channel = 1, .bits_per_sample = 16,
     };
     if (esp_codec_dev_open(s_speaker, &format) != 0 ||
-        esp_codec_dev_set_out_vol(s_speaker, 60) != 0) goto device_error;
+        esp_codec_dev_set_out_vol(s_speaker, 90) != 0) goto device_error;
     if (xTaskCreate(playback_task, "aruka_playback", PLAYER_STACK_BYTES, NULL, 4,
                     &s_task) != pdPASS) goto no_mem;
     s_stopping = false;

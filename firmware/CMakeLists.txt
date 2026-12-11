@@ -3,4 +3,9 @@
 cmake_minimum_required(VERSION 3.16)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+if(ARUKA_SERVO_DIRECT_BENCH)
+    # ESP-IDF resolves component requirements in a separate CMake process.
+    idf_build_set_property(ARUKA_SERVO_DIRECT_BENCH ON)
+    idf_build_set_property(MINIMAL_BUILD ON)
+endif()
 project(firmware)
