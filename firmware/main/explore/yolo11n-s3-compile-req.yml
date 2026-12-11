@@ -1,0 +1,42 @@
+# Operators from the bundled ESP32-S3 YOLO11n-320 INT8 data graph.
+# The legacy EDL selects kernels at runtime. Keep the ESP32-S3 INT8 Conv rules.
+kernel_abi: 1
+
+ops:
+  - Add
+  - Concat
+  - Conv
+  - MatMul
+  - MaxPool
+  - Mul
+  - QuantizeLinear
+  - RequantizeLinear
+  - Reshape
+  - Resize
+  - Slice
+  - Softmax
+  - Split
+  - Swish
+  - Transpose
+
+kernels:
+  - dl_tie728_s8_conv2d_11cn
+  - dl_tie728_s8_conv2d_11cn_prelu
+  - dl_tie728_s8_conv2d_11cn_relu
+  - dl_tie728_s8_conv2d_33cn
+  - dl_tie728_s8_conv2d_33cn_prelu
+  - dl_tie728_s8_conv2d_33cn_relu
+  - dl_tie728_s8_conv2d_hwcn
+  - dl_tie728_s8_conv2d_hwcn_prelu
+  - dl_tie728_s8_conv2d_hwcn_relu
+  - dl_tie728_s8_depthwise_conv2d_33c1
+  - dl_tie728_s8_depthwise_conv2d_33c1_prelu
+  - dl_tie728_s8_depthwise_conv2d_33c1_relu
+  - dl_tie728_s8_depthwise_conv2d_hwc1
+  - dl_tie728_s8_depthwise_conv2d_hwc1_prelu
+  - dl_tie728_s8_depthwise_conv2d_hwc1_relu
+  - dl_tie728_s8_unaligned_conv2d_11cn
+  - dl_tie728_s8_unaligned_conv2d_33cn
+  - dl_tie728_s8_unaligned_conv2d_hwcn
+  - dl_tie728_s8_unaligned_depthwise_conv2d_33c1
+  - dl_tie728_s8_unaligned_depthwise_conv2d_hwc1

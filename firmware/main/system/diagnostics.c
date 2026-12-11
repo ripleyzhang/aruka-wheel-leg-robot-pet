@@ -11,7 +11,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#if CONFIG_ARUKA_CAMERA_BENCH
+#if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 #include "explore/vision.h"
 #endif
 
@@ -120,6 +120,15 @@ bool aruka_diag_publish(aruka_mode_state_t mode, aruka_http_response_t *response
   char components[48];
   snprintf(components, sizeof(components), ",\"components\":{\"camera\":\"%s\"}",
            aruka_vision_camera_state());
+#elif CONFIG_ARUKA_VISION_BENCH
+  aruka_detection_t detection;
+  bool camera_active;
+  const char *detector = aruka_vision_detection_report(&detection, &camera_active);
+  const bool has_frame = !strcmp(detector, "detected") || !strcmp(detector, "empty");
+  char components[96];
+  snprintf(components, sizeof(components), ",\"components\":{\"camera\":\"%s\",\"object_detector\":\"%s\"}",
+           camera_active ? "ACTIVE" : "OFF", has_frame ? "ACTIVE" :
+           !strcmp(detector, "failure") ? "FAULT" : !strcmp(detector, "off") ? "OFF" : "INITIALIZING");
 #else
   const char *components = "";
 #endif
@@ -129,7 +138,7 @@ bool aruka_diag_publish(aruka_mode_state_t mode, aruka_http_response_t *response
       "\"sequence\":%u,\"build_id\":\"%s\",\"simulated\":false,\"wifi_state\":\"CONNECTED\","
       "\"wifi_ip\":\"%s\",\"mode\":\"%s\",\"dropped_events\":%u,\"resources\":{"
       "\"internal_free\":%u,\"internal_largest\":%u,\"dma_free\":%u,\"dma_largest\":%u,"
-      "\"psram_free\":%u,\"internal_min_free\":%u,\"network_stack_hwm\":%u,\"mode_stack_hwm\":%u}%s},\"events\":[",
+      "\"psram_free\":%u,\"internal_min_free\":%u,\"network_stack_hwm\":%u,\"mode_stack_hwm\":%u}%s",
       utc, s_boot_id, ++s_snapshot_sequence, build, ip, aruka_diag_mode_name(mode), dropped,
       (unsigned)heap_caps_get_free_size(internal),
       (unsigned)heap_caps_get_largest_free_block(internal),
@@ -141,6 +150,35 @@ bool aruka_diag_publish(aruka_mode_state_t mode, aruka_http_response_t *response
       __atomic_load_n(&s_mode_stack, __ATOMIC_RELAXED), components);
   if (used < 0 || (size_t)used >= sizeof(s_body)) return false;
   const int64_t now_us = esp_timer_get_time();
+#if CONFIG_ARUKA_VISION_BENCH
+  int extra = snprintf(s_body + used, sizeof(s_body) - used,
+      ",\"detection\":{\"state\":\"%s\",\"source\":\"%s\"",
+      detector, aruka_vision_static_input() ? "static" : "camera");
+  if (extra < 0 || (size_t)extra >= sizeof(s_body) - used) return false;
+  used += extra;
+  if (has_frame) {
+    extra = snprintf(s_body + used, sizeof(s_body) - used,
+        ",\"capture_ms\":%lld,\"completed_ms\":%lld,\"age_ms\":%lld,\"latency_ms\":%u,\"objects\":[",
+        (long long)(detection.captured_us / 1000), (long long)(detection.completed_us / 1000),
+        (long long)((now_us - detection.captured_us) / 1000), detection.latency_ms);
+    if (extra < 0 || (size_t)extra >= sizeof(s_body) - used) return false;
+    used += extra;
+    for (unsigned i = 0; i < detection.count; ++i) {
+      const aruka_detection_box_t *box = &detection.boxes[i];
+      extra = snprintf(s_body + used, sizeof(s_body) - used,
+          "%s{\"label\":\"%s\",\"confidence\":%.3f,\"box\":[%u,%u,%u,%u]}",
+          i ? "," : "", box->label, (double)box->confidence, box->x1, box->y1, box->x2, box->y2);
+      if (extra < 0 || (size_t)extra >= sizeof(s_body) - used) return false;
+      used += extra;
+    }
+    s_body[used++] = ']';
+  }
+  s_body[used++] = '}';
+#endif
+  if ((size_t)used + sizeof("},\"events\":[") >= sizeof(s_body)) return false;
+  memcpy(s_body + used, "},\"events\":[", sizeof("},\"events\":["));
+  used += sizeof("},\"events\":[") - 1;
+
   const time_t now = time(NULL);
   for (unsigned i = 0; i < count; ++i) {
     const diagnostic_event_t *event = &s_batch[i];

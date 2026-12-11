@@ -6,7 +6,7 @@ import { api } from "@/lib/api/client";
 import type { MonitorSnapshot } from "@/lib/device/validation";
 
 type Status = {
-  snapshot: (MonitorSnapshot & {freshness: "fresh" | "stale"}) | null;
+  snapshot: (MonitorSnapshot & {freshness: "fresh" | "stale"; received_at: string}) | null;
 };
 
 const components = [
@@ -33,10 +33,70 @@ function ModuleStatus({label, on}: {label: string; on: boolean}) {
   );
 }
 
+const detectorMessages = {
+  off: "Off",
+  waiting: "Waiting for a result",
+  failure: "Detector or camera failed",
+  stale: "Result is stale or the camera disconnected",
+};
+
+type Snapshot = NonNullable<Status["snapshot"]>;
+
+function detectionAge(snapshot: Snapshot, clock: number) {
+  const report = snapshot.detection;
+  return report && "age_ms" in report
+    ? report.age_ms + Math.max(0, clock - Date.parse(snapshot.received_at)) : 0;
+}
+
+function DetectionStatus({snapshot, age, expired}: {snapshot: Snapshot; age: number; expired: boolean}) {
+  const report = snapshot.detection;
+  if (!report) return null;
+  const result = "objects" in report && !expired ? report : null;
+  const message = "objects" in report
+    ? expired ? detectorMessages.stale : report.objects.length ? `${report.objects.length} detected` : "No objects detected"
+    : detectorMessages[report.state];
+  const resources = snapshot.resources;
+
+  return (
+    <section className="panel mt-4 max-w-xl" aria-label="Object detection details">
+      <h2 className="text-lg font-semibold">Object Detection</h2>
+      <p className="quiet text-sm">{report.source === "static" ? "Static image" : "Camera"} · {message}</p>
+      {result && (
+        <>
+          <p className="my-2 text-sm">
+            Inference {result.latency_ms} ms · Result age {(age / 1000).toFixed(1)} s
+          </p>
+          {result.objects.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead><tr><th>Object</th><th>Confidence</th><th>Box (px)</th><th>Center (px)</th></tr></thead>
+                <tbody>
+                  {result.objects.map(({label, confidence, box: [x1, y1, x2, y2]}, index) => (
+                    <tr key={index} className="border-t">
+                      <td>{label}</td><td>{(confidence * 100).toFixed(1)}%</td>
+                      <td>({x1}, {y1})–({x2}, {y2})</td>
+                      <td>({(x1 + x2) / 2}, {(y1 + y2) / 2})</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+      <p className="mt-2 text-xs text-muted-foreground">
+        Free / largest block (KiB) · Internal {(resources.internal_free / 1024).toFixed(1)} /
+        {" "}{(resources.internal_largest / 1024).toFixed(1)} · DMA {(resources.dma_free / 1024).toFixed(1)} /
+        {" "}{(resources.dma_largest / 1024).toFixed(1)} · PSRAM free {(resources.psram_free / 1024).toFixed(1)}
+      </p>
+    </section>
+  );
+}
+
 export function RobotMonitor() {
   const [clock, setClock] = useState(0);
   useEffect(() => {
-    const timer = window.setInterval(() => setClock(Date.now()), 5000);
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -50,6 +110,12 @@ export function RobotMonitor() {
   // React Query can pause refetches when the browser loses connectivity.
   const fresh = !status.isError && clock - status.dataUpdatedAt <= 30000
     && snapshot?.freshness === "fresh" ? snapshot : null;
+
+  const age = fresh ? detectionAge(fresh, clock) : 0;
+  const report = fresh?.detection;
+  const expired = report && "completed_ms" in report
+    ? age - (report.completed_ms - report.capture_ms) > (report.source === "static" ? 30000 : 12000)
+    : false;
 
   return (
     <>
@@ -69,12 +135,16 @@ export function RobotMonitor() {
               <ModuleStatus label="Wi-Fi" on={fresh?.wifi_state === "CONNECTED"} />
               {components.map(([key, label]) => {
                 const state = fresh?.components?.[key];
-                return <ModuleStatus key={key} label={label} on={state === "READY" || state === "ACTIVE"} />;
+                const staleDetection = expired && (key === "camera" || key === "object_detector");
+                return <ModuleStatus key={key} label={label}
+                  on={!staleDetection && (state === "READY" || state === "ACTIVE")} />;
               })}
             </dl>
           </>
         )}
       </section>
+      {fresh ? <DetectionStatus snapshot={fresh} age={age} expired={expired} />
+        : snapshot?.detection && <p role="status" className="quiet mt-4 text-sm">Detection report is stale.</p>}
     </>
   );
 }

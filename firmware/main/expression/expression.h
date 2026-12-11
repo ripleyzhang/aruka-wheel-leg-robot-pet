@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "explore/vision.h"
 
 // Visual persona.
 // This describes appearance, not Wish Cycle state.
@@ -43,7 +44,7 @@ esp_err_t aruka_expression_show_idle_message(const char *message);
 esp_err_t aruka_expression_show_explore_message(const char *message);
 esp_err_t aruka_expression_show_camera_frame(const char *message,
                                              const uint16_t *pixels,
-                                             bool show_preview);
+                                             bool show_preview, const aruka_detection_t *detection);
 
 // The EXP-02 emotion setter/getter were removed: reward faces cannot be
 // represented accurately by the old emotion enum. Behavior owns face selection.

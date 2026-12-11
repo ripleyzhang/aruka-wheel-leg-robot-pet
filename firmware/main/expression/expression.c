@@ -139,6 +139,9 @@ static esp_err_t update_mode_ui(aruka_expression_ui_state_t state, const char *n
       case ARUKA_UI_IDLE: status = ""; break;
     }
   }
+#if CONFIG_ARUKA_VISION_BENCH
+  if (vision) status = "";
+#endif
   lv_label_set_text(s_mode_status, status);
   set_hidden(s_mode_status, status[0] == '\0');
   bsp_display_unlock();
@@ -170,7 +173,7 @@ esp_err_t aruka_expression_show_explore_message(const char *message) {
 #if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 esp_err_t aruka_expression_show_camera_frame(const char *message,
                                              const uint16_t *pixels,
-                                             bool show_preview) {
+                                             bool show_preview, const aruka_detection_t *detection) {
   if (!message || !s_initialized) return ESP_ERR_INVALID_ARG;
   if (!bsp_display_lock(100)) return ESP_ERR_TIMEOUT;
   if (s_ui_state != ARUKA_UI_VISION_ACTIVE) {
@@ -203,6 +206,20 @@ esp_err_t aruka_expression_show_camera_frame(const char *message,
       for (unsigned x = 0; x < PREVIEW_WIDTH; ++x)
         dst[x] = src[x * ARUKA_VISION_WIDTH / PREVIEW_WIDTH];
     }
+    for (unsigned i = 0; i < detection->count; ++i) {
+      const aruka_detection_box_t *box = &detection->boxes[i];
+      unsigned x1 = box->x1 * PREVIEW_WIDTH / ARUKA_VISION_WIDTH;
+      unsigned y1 = box->y1 * PREVIEW_HEIGHT / ARUKA_VISION_HEIGHT;
+      unsigned x2 = box->x2 * PREVIEW_WIDTH / ARUKA_VISION_WIDTH;
+      unsigned y2 = box->y2 * PREVIEW_HEIGHT / ARUKA_VISION_HEIGHT;
+      uint16_t *top = (uint16_t *)(s_vision_pixels + y1 * s_vision_stride);
+      uint16_t *bottom = (uint16_t *)(s_vision_pixels + y2 * s_vision_stride);
+      for (unsigned x = x1; x <= x2; ++x) top[x] = bottom[x] = 0x07e0;
+      for (unsigned y = y1; y <= y2; ++y) {
+        uint16_t *row = (uint16_t *)(s_vision_pixels + y * s_vision_stride);
+        row[x1] = row[x2] = 0x07e0;
+      }
+    }
     lv_obj_invalidate(s_vision_canvas);
     set_hidden(s_vision_canvas, false);
   } else if (!show_preview) {
@@ -210,16 +227,16 @@ esp_err_t aruka_expression_show_camera_frame(const char *message,
   }
   if (pixels && !s_vision_canvas) {
     lv_label_set_text_fmt(s_mode_status, "%s | No preview RAM", message);
-#if CONFIG_ARUKA_CAMERA_BENCH
-    aruka_diag_event("ERROR", "sensor", "camera_preview", "U1 LCD preview allocation failed");
-#endif
+    aruka_diag_event("ERROR", "sensor", "camera_preview", "LCD preview allocation failed");
   } else if (strcmp(lv_label_get_text(s_mode_status), message) != 0) {
     lv_label_set_text(s_mode_status, message);
   }
 #if CONFIG_ARUKA_CAMERA_BENCH
   set_hidden(s_mode_status, show_preview && s_vision_canvas);
+#elif defined(ARUKA_VISION_TIMING_LCD)
+  set_hidden(s_mode_status, lv_label_get_text(s_mode_status)[0] == '\0');
 #else
-  set_hidden(s_mode_status, false);
+  set_hidden(s_mode_status, true);
 #endif
   bsp_display_unlock();
   return ESP_OK;

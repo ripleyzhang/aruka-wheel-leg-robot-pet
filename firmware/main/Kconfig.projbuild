@@ -23,7 +23,7 @@ config ARUKA_CAMERA_BENCH
         Capture C270 MJPEG and preview it on the LCD on demand in Explore.
 
 config ARUKA_VISION_BENCH
-    bool "Enable H8 stationary camera detection"
+    bool "Enable U2 stationary object detection"
     depends on SPIRAM && !ARUKA_TOF_BENCH && !ARUKA_MOTOR_BENCH
     depends on !ARUKA_CAMERA_BENCH
     select FLASH_COCO_DETECT_YOLO11N_320_S8_V1

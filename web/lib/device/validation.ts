@@ -24,6 +24,31 @@ const eventSchema=z.strictObject({
 });
 const counter = z.number().int().min(0).max(0xffffffff);
 const componentState = z.enum(["OFF", "NOT RUN", "INITIALIZING", "READY", "ACTIVE", "BLOCKED", "FAULT"]);
+const detectionSource = z.enum(["camera", "static"]);
+const imageX = z.number().int().min(0).max(319);
+const imageY = z.number().int().min(0).max(239);
+const objectDetection = z.strictObject({
+  label: z.string().regex(/^[a-z][a-z ]{0,24}$/).refine(label => label !== "person"),
+  confidence: z.number().min(0).max(1),
+  box: z.tuple([imageX, imageY, imageX, imageY]).refine(([x1, y1, x2, y2]) => x2 > x1 && y2 > y1),
+});
+const detectionReport = z.union([
+  z.strictObject({
+    source: detectionSource,
+    state: z.enum(["off", "waiting", "stale", "failure"]),
+  }),
+  z.strictObject({
+    source: detectionSource,
+    state: z.enum(["detected", "empty"]),
+    capture_ms: z.number().int().nonnegative(),
+    completed_ms: z.number().int().nonnegative(),
+    age_ms: counter,
+    latency_ms: counter,
+    objects: z.array(objectDetection).max(10),
+  }).refine(report => report.completed_ms >= report.capture_ms
+    && report.latency_ms <= report.completed_ms - report.capture_ms
+    && (report.state === "detected") === (report.objects.length > 0)),
+]);
 export const monitorSnapshotSchema = z.strictObject({
   version: z.literal(1),
   recorded_at: timestamp,
@@ -45,6 +70,7 @@ export const monitorSnapshotSchema = z.strictObject({
     network_stack_hwm: counter,
     mode_stack_hwm: counter,
   }),
+  detection: detectionReport.optional(),
   components: z.partialRecord(z.enum([
     "camera", "object_detector", "vl53l5cx", "rgb", "pan_servo", "tilt_servo",
     "mcp23017", "pca9685", "chassis_motor_controller",

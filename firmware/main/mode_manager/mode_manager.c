@@ -268,9 +268,10 @@ static bool s_vision_preview;
 static void poll_vision(void) {
   char notice[sizeof(s_vision_notice)];
   bool show_preview;
-  const uint16_t *frame = aruka_vision_take_frame(notice, sizeof(notice), &show_preview);
+  aruka_detection_t detection;
+  const uint16_t *frame = aruka_vision_take_frame(notice, sizeof(notice), &show_preview, &detection);
   if (frame || s_vision_preview != show_preview || strcmp(s_vision_notice, notice) != 0) {
-    if (aruka_expression_show_camera_frame(notice, frame, show_preview) == ESP_OK) {
+    if (aruka_expression_show_camera_frame(notice, frame, show_preview, &detection) == ESP_OK) {
       strlcpy(s_vision_notice, notice, sizeof(s_vision_notice));
       s_vision_preview = show_preview;
     }
