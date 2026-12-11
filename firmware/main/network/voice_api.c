@@ -66,12 +66,8 @@ static bool can_request(void) {
          heap_caps_get_largest_free_block(caps) >= MIN_INTERNAL_BLOCK;
 }
 
-static const cJSON * field(const cJSON * object, const char * key) {
-  return cJSON_GetObjectItemCaseSensitive(object, key);
-}
-
 static const char * text(const cJSON * object, const char * key) {
-  const cJSON * item = field(object, key);
+  const cJSON * item = cJSON_GetObjectItemCaseSensitive(object, key);
   return cJSON_IsString(item) && item->valuestring ? item->valuestring : "";
 }
 
@@ -91,13 +87,15 @@ static bool valid_id(const char * id) {
   return true;
 }
 
-static bool valid_category(const char * category) {
-  return !strcmp(category, "coursework") || !strcmp(category, "work") ||
-         !strcmp(category, "daily_life");
+static int category_rank(const char *category) {
+  static const char *const categories[] = {"coursework", "daily_life", "work"};
+  for (size_t i = 0; i < sizeof(categories) / sizeof(categories[0]); ++i)
+    if (!strcmp(category, categories[i])) return (int)i;
+  return -1;
 }
 
 static bool read_balance(const cJSON * data) {
-  const cJSON * n = field(data, "points_balance");
+  const cJSON * n = cJSON_GetObjectItemCaseSensitive(data, "points_balance");
   if (!cJSON_IsNumber(n) ||
       !(n->valuedouble >= 0 && n->valuedouble <= 9007199254740991.0) ||
       n->valuedouble != (double)(int64_t)n->valuedouble)
@@ -121,7 +119,8 @@ static const char * error_code(const aruka_http_response_t * response) {
   cJSON * root = response->body_len && response->body_len <= 512
                      ? cJSON_ParseWithLength(response->body, response->body_len)
                      : NULL;
-  const char * raw = text(field(root, "error"), "code");
+  const cJSON * error = cJSON_GetObjectItemCaseSensitive(root, "error");
+  const char * raw = text(error, "code");
   const char * code = *raw ? "OTHER" : "MISSING";
   for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); ++i)
     if (!strcmp(raw, codes[i])) {
@@ -164,7 +163,8 @@ static cJSON * request(aruka_http_response_t * response,
                          ? cJSON_ParseWithLengthOpts(
                                response->body, response->body_len + 1, NULL, true)
                          : NULL;
-      if (cJSON_IsTrue(field(root, "success")) && cJSON_IsObject(field(root, "data")))
+      if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "success")) &&
+          cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(root, "data")))
         return root;
       cJSON_Delete(root);
       ESP_LOGW(TAG, "Invalid success envelope");
@@ -187,8 +187,7 @@ static cJSON * request(aruka_http_response_t * response,
       }
     }
     bool transient = err != ESP_OK || status == 408 || status == 429 || status >= 500;
-    if (mutation && (err != ESP_OK || status == 408 || status >= 500 || status < 400 ||
-                     status >= 600))
+    if (mutation && (err != ESP_OK || status == 408 || status >= 500 || status < 400))
       s_result.outcome = ARUKA_API_UNCONFIRMED;
     if (!transient || err == ESP_ERR_INVALID_SIZE || i + 1 == attempts)
       break;
@@ -197,22 +196,10 @@ static cJSON * request(aruka_http_response_t * response,
   return NULL;
 }
 
-/* Temporary read-only compatibility path while /tasks/next is not deployed.
- * Match the existing Device API category/order/UUID ordering contract. */
-static int category_rank(const char * category) {
-  if (!strcmp(category, "coursework"))
-    return 0;
-  if (!strcmp(category, "daily_life"))
-    return 1;
-  if (!strcmp(category, "work"))
-    return 2;
-  return -1;
-}
-
 static bool read_task_cursor(const cJSON * task, aruka_voice_cursor_t * cursor) {
-  const cJSON * order = field(task, "sort_order");
+  const cJSON * order = cJSON_GetObjectItemCaseSensitive(task, "sort_order");
   const char *id = text(task, "id"), *category = text(task, "category");
-  if (!valid_id(id) || !valid_category(category) ||
+  if (!valid_id(id) || category_rank(category) < 0 ||
       strcmp(text(task, "status"), "pending") || !cJSON_IsNumber(order) ||
       order->valuedouble != (double)order->valueint)
     return false;
@@ -238,11 +225,13 @@ static void accept_task(const cJSON * task, const aruka_voice_cursor_t * cursor)
   s_result.outcome = ARUKA_API_OK;
 }
 
+// Read-only fallback preserves the Device API category, order and UUID ordering.
 static void navigate_fallback(aruka_http_response_t * response) {
   cJSON * root = request(response, ARUKA_HTTP_GET, "/api/device/tasks", NULL);
   if (!root)
     return;
-  const cJSON * pending = field(field(root, "data"), "pending");
+  const cJSON * data = cJSON_GetObjectItemCaseSensitive(root, "data");
+  const cJSON * pending = cJSON_GetObjectItemCaseSensitive(data, "pending");
   const cJSON *task, *best = NULL;
   aruka_voice_cursor_t selected = {0};
   if (!cJSON_IsArray(pending))
@@ -273,7 +262,7 @@ static void navigate(aruka_http_response_t * response) {
   const aruka_voice_cursor_t * cursor = &s_result.cursor;
   if (cursor->id[0]) {
     if (!valid_id(cursor->id) || !memchr(cursor->category, 0, sizeof(cursor->category)) ||
-        !valid_category(cursor->category))
+        category_rank(cursor->category) < 0)
       return;
     snprintf(path,
              sizeof(path),
@@ -296,7 +285,8 @@ static void navigate(aruka_http_response_t * response) {
     }
     return;
   }
-  const cJSON * task = field(field(root, "data"), "task");
+  const cJSON * data = cJSON_GetObjectItemCaseSensitive(root, "data");
+  const cJSON * task = cJSON_GetObjectItemCaseSensitive(data, "task");
   aruka_voice_cursor_t selected = {0};
   if (cJSON_IsNull(task))
     s_result.outcome = ARUKA_API_NO_TASK;
@@ -317,7 +307,8 @@ static void complete(aruka_http_response_t * response) {
   cJSON * root = request(response, ARUKA_HTTP_POST, path, NULL);
   if (!root)
     return;
-  const cJSON *data = field(root, "data"), *task = field(data, "task");
+  const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+  const cJSON *task = cJSON_GetObjectItemCaseSensitive(data, "task");
   if (!strcmp(text(task, "id"), s_result.cursor.id) &&
       !strcmp(text(task, "status"), "completed") && read_balance(data)) {
     snprintf(s_result.title, sizeof(s_result.title), "%s", text(task, "title"));
@@ -379,7 +370,8 @@ static void redeem(aruka_http_response_t * response) {
   cJSON * root =
       request(response, ARUKA_HTTP_POST, "/api/device/rewards/redeem-first", body);
   if (root) {
-    const cJSON *data = field(root, "data"), *reward = field(data, "reward");
+    const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+    const cJSON *reward = cJSON_GetObjectItemCaseSensitive(data, "reward");
     if (cJSON_IsNull(reward) && read_balance(data))
       s_result.outcome = ARUKA_API_NO_WISH;
     else if (valid_id(text(reward, "id")) &&

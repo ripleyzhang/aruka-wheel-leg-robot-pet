@@ -17,14 +17,11 @@
 
 static const char *TAG = "ARUKA_AUDIO";
 static aruka_board_codec_t s_speaker_owner;
-static esp_codec_dev_handle_t s_speaker;
 static QueueHandle_t s_queue;
 static QueueHandle_t s_results;
 static QueueHandle_t s_mode_results;
 static QueueHandle_t s_stopped;
 static int16_t *s_pcm_buffer;
-static bool s_pcm_in_psram;
-static TaskHandle_t s_task;
 static volatile uint32_t s_pending;
 static volatile uint32_t s_generation;
 static volatile bool s_cancel_requested;
@@ -50,6 +47,9 @@ static const clip_asset_t s_assets[ARUKA_CLIP_COUNT] = {
     ARUKA_ASSET_reminder, ARUKA_ASSET_repeat, ARUKA_ASSET_wish_ready,
     ARUKA_ASSET_wish_granted, ARUKA_ASSET_satisfied
 };
+
+enum { PCM_SAMPLE_RATE = 16000, PCM_CHANNELS = 1, PCM_BITS = 16,
+       PCM_FRAME_BYTES = PCM_CHANNELS * PCM_BITS / 8 };
 
 static uint16_t read_u16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -77,13 +77,14 @@ static esp_err_t parse_wav(const uint8_t *wav, size_t size,
         if (length > limit - offset) return ESP_ERR_INVALID_SIZE;
         const uint8_t *data = wav + offset;
         if (!memcmp(chunk, "fmt ", 4)) {
-            if (length < 16 || read_u16(data) != 1 || read_u16(data + 2) != 1 ||
-                read_u32(data + 4) != 16000 || read_u32(data + 8) != 32000 ||
-                read_u16(data + 12) != 2 || read_u16(data + 14) != 16)
+            if (length < 16 || read_u16(data) != 1 || read_u16(data + 2) != PCM_CHANNELS ||
+                read_u32(data + 4) != PCM_SAMPLE_RATE ||
+                read_u32(data + 8) != PCM_SAMPLE_RATE * PCM_FRAME_BYTES ||
+                read_u16(data + 12) != PCM_FRAME_BYTES || read_u16(data + 14) != PCM_BITS)
                 return ESP_ERR_NOT_SUPPORTED;
             format_ok = true;
         } else if (!memcmp(chunk, "data", 4)) {
-            if (*pcm || !length || (length & 1)) return ESP_ERR_INVALID_SIZE;
+            if (*pcm || !length || length % PCM_FRAME_BYTES) return ESP_ERR_INVALID_SIZE;
             *pcm = data;
             *pcm_size = length;
         }
@@ -106,13 +107,13 @@ static esp_err_t play_clip(aruka_audio_clip_t clip) {
                  asset->name, esp_err_to_name(ret));
         return ret;
     }
-    if (!s_speaker || !s_pcm_buffer) return ESP_ERR_INVALID_STATE;
+    if (!s_speaker_owner.device || !s_pcm_buffer) return ESP_ERR_INVALID_STATE;
     ESP_LOGI(TAG, "Playing %s", asset->name);
     aruka_log_memory("audio playback streaming");
     while (bytes && !__atomic_load_n(&s_cancel_requested, __ATOMIC_SEQ_CST)) {
         size_t count = bytes < PCM_CHUNK_BYTES ? bytes : PCM_CHUNK_BYTES;
         memcpy(s_pcm_buffer, pcm, count);
-        int err = esp_codec_dev_write(s_speaker, s_pcm_buffer, count);
+        int err = esp_codec_dev_write(s_speaker_owner.device, s_pcm_buffer, count);
         if (err != 0) {
             ESP_LOGE(TAG, "Codec write failed for %s: %d", asset->name, err);
             return ESP_FAIL;
@@ -121,6 +122,14 @@ static esp_err_t play_clip(aruka_audio_clip_t clip) {
         bytes -= count;
     }
     return ESP_OK;
+}
+
+static void delete_playback_queues(void) {
+    if (s_queue) vQueueDelete(s_queue);
+    if (s_results) vQueueDelete(s_results);
+    if (s_mode_results) vQueueDelete(s_mode_results);
+    if (s_stopped) vQueueDelete(s_stopped);
+    s_queue = s_results = s_mode_results = s_stopped = NULL;
 }
 
 static void playback_task(void *arg) {
@@ -154,10 +163,7 @@ static void playback_task(void *arg) {
                  (unsigned)(uxTaskGetStackHighWaterMark(NULL)));
         aruka_log_memory("audio playback complete");
     }
-    if (s_speaker) {
-        aruka_board_codec_destroy(&s_speaker_owner);
-        s_speaker = NULL;
-    }
+    if (s_speaker_owner.device) aruka_board_codec_destroy(&s_speaker_owner);
     if (s_pcm_buffer) {
         heap_caps_free(s_pcm_buffer);
         s_pcm_buffer = NULL;
@@ -170,57 +176,40 @@ esp_err_t aruka_audio_player_init(void) {
     if (s_queue) return ESP_ERR_INVALID_STATE;
     aruka_log_memory("audio activation before allocation");
     s_pcm_buffer = heap_caps_malloc(PCM_CHUNK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_pcm_in_psram = s_pcm_buffer != NULL;
-    if (!s_pcm_buffer)
+    const bool pcm_in_psram = s_pcm_buffer != NULL;
+    if (!pcm_in_psram)
         s_pcm_buffer = heap_caps_malloc(PCM_CHUNK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_pcm_buffer) return ESP_ERR_NO_MEM;
     s_queue = xQueueCreate(AUDIO_QUEUE_LENGTH, sizeof(audio_request_t));
     s_results = xQueueCreate(1, sizeof(aruka_audio_result_t));
     s_mode_results = xQueueCreate(1, sizeof(aruka_audio_result_t));
     s_stopped = xQueueCreate(1, sizeof(uint8_t));
-    if (!s_queue || !s_results || !s_mode_results || !s_stopped) goto no_mem;
-    s_speaker = aruka_board_codec_create(&s_speaker_owner, true);
-    if (!s_speaker) goto device_error;
+    esp_err_t err = ESP_ERR_NO_MEM;
+    if (!s_queue || !s_results || !s_mode_results || !s_stopped) goto fail;
+    err = ESP_FAIL;
+    esp_codec_dev_handle_t speaker = aruka_board_codec_create(&s_speaker_owner, true);
+    if (!speaker) goto fail;
     esp_codec_dev_sample_info_t format = {
-        .sample_rate = 16000, .channel = 1, .bits_per_sample = 16,
+        .sample_rate = PCM_SAMPLE_RATE, .channel = PCM_CHANNELS, .bits_per_sample = PCM_BITS,
     };
-    if (esp_codec_dev_open(s_speaker, &format) != 0 ||
-        esp_codec_dev_set_out_vol(s_speaker, 90) != 0) goto device_error;
-    if (xTaskCreate(playback_task, "aruka_playback", PLAYER_STACK_BYTES, NULL, 4,
-                    &s_task) != pdPASS) goto no_mem;
+    if (esp_codec_dev_open(speaker, &format) != 0 ||
+        esp_codec_dev_set_out_vol(speaker, 90) != 0) goto fail;
+    err = ESP_ERR_NO_MEM;
+    if (xTaskCreate(playback_task, "aruka_playback", PLAYER_STACK_BYTES, NULL, 4, NULL) != pdPASS)
+        goto fail;
     s_stopping = false;
     ESP_LOGI(TAG, "On-demand player ready; PCM staging=%u bytes (%s)", PCM_CHUNK_BYTES,
-             s_pcm_in_psram ? "PSRAM" : "internal");
+             pcm_in_psram ? "PSRAM" : "internal");
     aruka_log_memory("audio activation allocated");
     return ESP_OK;
 
-device_error:
-    if (s_speaker) {
-        aruka_board_codec_destroy(&s_speaker_owner);
-        s_speaker = NULL;
-    }
-    if (s_queue) vQueueDelete(s_queue);
-    if (s_results) vQueueDelete(s_results);
-    if (s_mode_results) vQueueDelete(s_mode_results);
-    if (s_stopped) vQueueDelete(s_stopped);
-    s_queue = s_results = s_mode_results = s_stopped = NULL;
+fail:
+    if (s_speaker_owner.device) aruka_board_codec_destroy(&s_speaker_owner);
+    delete_playback_queues();
     heap_caps_free(s_pcm_buffer);
     s_pcm_buffer = NULL;
-    aruka_log_memory("audio activation failed");
-    return ESP_FAIL;
-no_mem:
-    if (s_speaker) {
-        aruka_board_codec_destroy(&s_speaker_owner);
-        s_speaker = NULL;
-    }
-    if (s_queue) vQueueDelete(s_queue);
-    if (s_results) vQueueDelete(s_results);
-    if (s_mode_results) vQueueDelete(s_mode_results);
-    if (s_stopped) vQueueDelete(s_stopped);
-    s_queue = s_results = s_mode_results = s_stopped = NULL;
-    heap_caps_free(s_pcm_buffer);
-    s_pcm_buffer = NULL;
-    return ESP_ERR_NO_MEM;
+    if (err == ESP_FAIL) aruka_log_memory("audio activation failed");
+    return err;
 }
 
 esp_err_t aruka_audio_player_deinit(void) {
@@ -234,26 +223,22 @@ esp_err_t aruka_audio_player_deinit(void) {
     uint8_t stopped;
     if (xQueueReceive(s_stopped, &stopped, pdMS_TO_TICKS(2000)) != pdTRUE)
         return ESP_ERR_TIMEOUT;
-    s_task = NULL;
-    vQueueDelete(s_queue);
-    vQueueDelete(s_results);
-    vQueueDelete(s_mode_results);
-    vQueueDelete(s_stopped);
-    s_queue = s_results = s_mode_results = s_stopped = NULL;
+    delete_playback_queues();
     s_stopping = false;
     aruka_log_memory("audio resources released");
     return ESP_OK;
 }
 
-esp_err_t aruka_audio_play_sequence(const aruka_audio_clip_t *clips, size_t count,
-                                    uint32_t token) {
-    if (!clips || !count || count > 2) return ESP_ERR_INVALID_ARG;
+static esp_err_t queue_playback(const aruka_audio_clip_t *clips, size_t count,
+                                uint32_t token, bool mode_completion) {
+    audio_request_t request = {.count = count, .token = token, .mode_completion = mode_completion};
+    if (!clips || !count || count > sizeof(request.clips) / sizeof(request.clips[0]))
+        return ESP_ERR_INVALID_ARG;
     for (size_t i = 0; i < count; ++i)
         if (clips[i] < ARUKA_CLIP_ASK || clips[i] >= ARUKA_CLIP_COUNT)
             return ESP_ERR_INVALID_ARG;
     if (!s_queue || s_stopping) return ESP_ERR_INVALID_STATE;
     if (aruka_audio_is_busy()) return ESP_ERR_INVALID_STATE;
-    audio_request_t request = {.count = count, .token = token};
     memcpy(request.clips, clips, count * sizeof(*clips));
     s_cancel_requested = false;
     __atomic_store_n(&s_pending, 1, __ATOMIC_SEQ_CST);
@@ -265,24 +250,17 @@ esp_err_t aruka_audio_play_sequence(const aruka_audio_clip_t *clips, size_t coun
     return ESP_OK;
 }
 
+esp_err_t aruka_audio_play_sequence(const aruka_audio_clip_t *clips, size_t count,
+                                    uint32_t token) {
+    return queue_playback(clips, count, token, false);
+}
+
 esp_err_t aruka_audio_play(aruka_audio_clip_t clip) {
     return aruka_audio_play_sequence(&clip, 1, 0);
 }
 esp_err_t aruka_audio_play_mode(aruka_audio_clip_t clip, uint32_t token) {
-    if (!token || clip < ARUKA_CLIP_ASK || clip >= ARUKA_CLIP_COUNT)
-        return ESP_ERR_INVALID_ARG;
-    if (!s_queue || s_stopping) return ESP_ERR_INVALID_STATE;
-    if (aruka_audio_is_busy()) return ESP_ERR_INVALID_STATE;
-    audio_request_t request = {.clips = {clip}, .count = 1, .token = token,
-                               .mode_completion = true};
-    s_cancel_requested = false;
-    __atomic_store_n(&s_pending, 1, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&s_generation, 1, __ATOMIC_SEQ_CST);
-    if (xQueueSend(s_queue, &request, 0) != pdTRUE) {
-        __atomic_store_n(&s_pending, 0, __ATOMIC_SEQ_CST);
-        return ESP_ERR_TIMEOUT;
-    }
-    return ESP_OK;
+    if (!token) return ESP_ERR_INVALID_ARG;
+    return queue_playback(&clip, 1, token, true);
 }
 bool aruka_audio_take_result(aruka_audio_result_t *result) {
     return result && s_results && xQueueReceive(s_results, result, 0) == pdTRUE;

@@ -242,7 +242,12 @@ static void finish_reminder_playback(void) {
   }
 }
 
-static bool reminder_response(const aruka_http_response_t *response, const char *id, bool start) {
+static bool acknowledge_reminder(const char *id, bool start, aruka_http_response_t *response) {
+  char path[96];
+  snprintf(path, sizeof(path), "/api/device/commands/%s/ack%s", id, start ? "?phase=start" : "");
+  if (aruka_https_request(ARUKA_HTTP_POST, path, NULL, response) != ESP_OK ||
+      response->status_code != 200) return false;
+
   cJSON *root = cJSON_ParseWithLength(response->body, response->body_len);
   const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
   const cJSON *status = cJSON_GetObjectItemCaseSensitive(data, "status");
@@ -255,6 +260,11 @@ static bool reminder_response(const aruka_http_response_t *response, const char 
   return valid;
 }
 
+static bool can_acknowledge_reminder(time_t slot) {
+  return aruka_mode_manager_state() == ARUKA_MODE_IDLE &&
+      aruka_reminder_slot_key(time(NULL)) == slot;
+}
+
 // True means the current slot's queue is empty. A granted item is drained before the next poll.
 static bool poll_reminder_commands(time_t slot) {
   aruka_http_response_t *response = s_worker_response;
@@ -263,39 +273,38 @@ static bool poll_reminder_commands(time_t slot) {
   cJSON *root = cJSON_ParseWithLength(response->body, response->body_len);
   cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
   cJSON *commands = cJSON_GetObjectItemCaseSensitive(data, "commands");
-  if (!cJSON_IsArray(commands)) { cJSON_Delete(root); return false; }
+  bool drained = false;
+  if (!cJSON_IsArray(commands)) goto done;
   cJSON *command = cJSON_GetArrayItem(commands, 0);
-  if (!command) { cJSON_Delete(root); return true; }
+  if (!command) {
+    drained = true;
+    goto done;
+  }
   cJSON *id = cJSON_GetObjectItemCaseSensitive(command, "id");
   cJSON *type = cJSON_GetObjectItemCaseSensitive(command, "command_type");
-  cJSON *title = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(command, "payload"), "title");
-  if (cJSON_IsString(id) && strlen(id->valuestring) == 36 &&
-      cJSON_IsString(type) && strcmp(type->valuestring, "TASK_REMINDER") == 0 &&
-      aruka_mode_manager_state() == ARUKA_MODE_IDLE && aruka_reminder_slot_key(time(NULL)) == slot) {
-    char path[96];
-    snprintf(path, sizeof(path), "/api/device/commands/%s/ack", id->valuestring);
-    if (aruka_https_request(ARUKA_HTTP_POST, path, NULL, response) == ESP_OK &&
-        response->status_code == 200 && reminder_response(response, id->valuestring, false) &&
-        aruka_mode_manager_state() == ARUKA_MODE_IDLE && aruka_reminder_slot_key(time(NULL)) == slot) {
-      snprintf(path, sizeof(path), "/api/device/commands/%s/ack?phase=start", id->valuestring);
-      if (aruka_https_request(ARUKA_HTTP_POST, path, NULL, response) == ESP_OK &&
-          response->status_code == 200 && reminder_response(response, id->valuestring, true)) {
-        reminder_receipt_t receipt = {0};
-        strlcpy(receipt.id, id->valuestring, sizeof(receipt.id));
-        s_receipt = receipt;
-        s_result_retry_us = 0;
-        if (reminder_journal(&receipt, true) == ESP_OK &&
-            aruka_reminder_slot_key(time(NULL)) == slot && aruka_mode_manager_state() == ARUKA_MODE_IDLE) {
-          aruka_mode_manager_set_reminder_title(cJSON_IsString(title) ? title->valuestring : "Task reminder");
-          aruka_mode_manager_set_reminder_deadline(slot + ARUKA_REMINDER_SLOT_SECONDS);
-          s_reminder_playing = aruka_mode_manager_post(ARUKA_MODE_EVENT_REMINDER) == ESP_OK;
-        }
-        if (!s_reminder_playing) s_receipt.outcome = 2;
-      }
-    }
+  cJSON *payload = cJSON_GetObjectItemCaseSensitive(command, "payload");
+  cJSON *title = cJSON_GetObjectItemCaseSensitive(payload, "title");
+  if (!cJSON_IsString(id) || strlen(id->valuestring) != 36 ||
+      !cJSON_IsString(type) || strcmp(type->valuestring, "TASK_REMINDER") != 0)
+    goto done;
+  if (!can_acknowledge_reminder(slot) || !acknowledge_reminder(id->valuestring, false, response) ||
+      !can_acknowledge_reminder(slot) || !acknowledge_reminder(id->valuestring, true, response))
+    goto done;
+
+  reminder_receipt_t receipt = {0};
+  strlcpy(receipt.id, id->valuestring, sizeof(receipt.id));
+  s_receipt = receipt;
+  s_result_retry_us = 0;
+  if (reminder_journal(&receipt, true) == ESP_OK &&
+      aruka_reminder_slot_key(time(NULL)) == slot && aruka_mode_manager_state() == ARUKA_MODE_IDLE) {
+    aruka_mode_manager_set_reminder_title(cJSON_IsString(title) ? title->valuestring : NULL);
+    aruka_mode_manager_set_reminder_deadline(slot + ARUKA_REMINDER_SLOT_SECONDS);
+    s_reminder_playing = aruka_mode_manager_post(ARUKA_MODE_EVENT_REMINDER) == ESP_OK;
   }
+  if (!s_reminder_playing) s_receipt.outcome = 2;
+done:
   cJSON_Delete(root);
-  return false;
+  return drained;
 }
 
 static bool monitor_has_headroom(void) {

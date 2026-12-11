@@ -55,5 +55,16 @@ int main(void) {
 #else
     assert(test_codec_bytes == 0);
 #endif
-    puts("Audio: WAV validation, bounded playback and completion passed.");
+    assert(aruka_audio_player_deinit() == ESP_OK);
+    assert(aruka_audio_player_deinit() == ESP_OK);
+    assert(aruka_audio_player_init() == ESP_OK);
+    assert(aruka_audio_play_mode(clip, 0) == ESP_ERR_INVALID_ARG);
+    assert(aruka_audio_play_mode(ARUKA_CLIP_COUNT, 8) == ESP_ERR_INVALID_ARG);
+    assert(aruka_audio_play_mode(clip, 8) == ESP_OK);
+    assert(aruka_audio_play_sequence(&clip, 1, 9) == ESP_ERR_INVALID_STATE);
+    playback_task(NULL);
+    assert(!aruka_audio_take_result(&result));
+    assert(aruka_audio_take_mode_result(&result) && result.token == 8 && result.status == expected);
+    assert(aruka_audio_player_deinit() == ESP_OK);
+    puts("Audio: WAV validation, playback, result routing and repeated init/deinit passed.");
 }

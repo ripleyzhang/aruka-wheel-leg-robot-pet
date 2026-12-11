@@ -22,7 +22,7 @@ static uint32_t s_wish_feedback_token;
 typedef enum { TASK_NONE, TASK_ACTIVE, TASK_END, TASK_UNCONFIRMED } task_state_t;
 static struct {
   uint32_t round;
-  uint32_t listening_round;
+  bool listening;
   aruka_voice_cursor_t cursor;
   task_state_t task;
   bool wish_granted;
@@ -34,12 +34,11 @@ static void reset_voice(void) {
 }
 
 static void refresh_face(void) {
-  bool listening = s_voice.listening_round != 0;
-  (void)aruka_set_face(
-      s_voice.wish_granted ? ARUKA_FACE_PERSONA_NANIKA : ARUKA_FACE_PERSONA_ALLUKA,
-      listening              ? ARUKA_FACE_LISTENING
-      : s_voice.wish_granted ? ARUKA_FACE_WISH_GRANTED
-                             : ARUKA_FACE_DEFAULT);
+  aruka_face_expression_t expression =
+      s_voice.wish_granted ? ARUKA_FACE_WISH_GRANTED : ARUKA_FACE_DEFAULT;
+  if (s_voice.listening) expression = ARUKA_FACE_LISTENING;
+  (void)aruka_set_face(s_voice.wish_granted ? ARUKA_FACE_PERSONA_NANIKA : ARUKA_FACE_PERSONA_ALLUKA,
+                      expression);
 }
 
 static void speak(aruka_audio_clip_t clip) {
@@ -78,7 +77,7 @@ bool aruka_behavior_voice_session_valid(uint32_t id) {
          (int32_t)(id - __atomic_load_n(&s_ended_interaction, __ATOMIC_ACQUIRE)) > 0;
 }
 
-static esp_err_t post(aruka_event_type_t type, uint32_t id) {
+esp_err_t aruka_behavior_post_voice_event(aruka_event_type_t type, uint32_t id) {
   if (!s_events || !id)
     return ESP_ERR_INVALID_STATE;
   aruka_event_t event = {.type = type, .interaction_id = id};
@@ -89,15 +88,11 @@ static esp_err_t post(aruka_event_type_t type, uint32_t id) {
   return ESP_ERR_TIMEOUT;
 }
 
-esp_err_t aruka_behavior_post_voice_event(aruka_event_type_t type, uint32_t id) {
-  return post(type, id);
-}
-
 esp_err_t aruka_behavior_end_voice_session(uint32_t id) {
   if (!id)
     return ESP_ERR_INVALID_ARG;
   __atomic_store_n(&s_ended_interaction, id, __ATOMIC_RELEASE);
-  return post(ARUKA_EVENT_VOICE_SESSION_END, id);
+  return aruka_behavior_post_voice_event(ARUKA_EVENT_VOICE_SESSION_END, id);
 }
 
 static void submit_voice_intent(aruka_event_t event) {
@@ -249,13 +244,13 @@ static void handle_event(aruka_event_t event) {
   }
   if (event.type == ARUKA_EVENT_VOICE_ROUND_READY) {
     s_voice.round = event.interaction_id;
-    s_voice.listening_round = event.interaction_id;
+    s_voice.listening = true;
     refresh_face();
     return;
   }
-  if (s_voice.listening_round != event.interaction_id || aruka_audio_is_busy())
+  if (!s_voice.listening || s_voice.round != event.interaction_id || aruka_audio_is_busy())
     return;
-  s_voice.listening_round = 0;
+  s_voice.listening = false;
   refresh_face();
   submit_voice_intent(event);
 }

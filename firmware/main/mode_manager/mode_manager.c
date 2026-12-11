@@ -40,9 +40,10 @@ typedef struct {
   uint32_t idle_generation;
 } mode_request_t;
 static char s_reminder_title[96];
+static const char *const default_reminder_title = "Task reminder";
 
 void aruka_mode_manager_set_reminder_title(const char *title) {
-  if (!title) title = "Task reminder";
+  if (!title) title = default_reminder_title;
   strlcpy(s_reminder_title, title, sizeof(s_reminder_title));
 }
 
@@ -192,7 +193,7 @@ static void play_reminder(void) {
     process_event(ARUKA_MODE_EVENT_AUDIO_FAILED);
     return;
   }
-  aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : "Task reminder");
+  aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : default_reminder_title);
   s_reminder_display_until_us = esp_timer_get_time() + 10000000;
 }
 

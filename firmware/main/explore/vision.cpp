@@ -240,14 +240,18 @@ void stream_event(const uvc_host_stream_event_data_t *event, void *) {
 #endif
 }
 
+bool is_capture_format(uvc_host_stream_format format, unsigned width, unsigned height) {
+  return format == UVC_VS_FORMAT_MJPEG && width == Width && height == Height;
+}
+
 bool frame_event(const uvc_host_frame_t *frame, void *) {
   if (stop_requested || disconnected) return true;
 #if defined(ARUKA_VISION_TIMING_LCD) && !defined(ARUKA_U2_STATIC_IMAGE)
   ++uvc_frames;
 #endif
+  const auto &format = frame->vs_format;
   if (!frame->data_len || frame->data_len > JpegCapacity ||
-      frame->vs_format.h_res != Width || frame->vs_format.v_res != Height ||
-      frame->vs_format.format != UVC_VS_FORMAT_MJPEG) {
+      !is_capture_format(format.format, format.h_res, format.v_res)) {
 #if CONFIG_ARUKA_CAMERA_BENCH
     ++rejected_count;
 #endif
@@ -284,7 +288,7 @@ esp_err_t open_camera(const Camera &camera, uvc_host_stream_hdl_t *stream) {
   if (err == ESP_OK) {
     for (size_t i = 0; i < count; ++i) {
       const auto &mode = formats[i];
-      if (mode.format == UVC_VS_FORMAT_MJPEG && mode.h_res == Width && mode.v_res == Height) {
+      if (is_capture_format(mode.format, mode.h_res, mode.v_res)) {
         fps = mode.default_interval ? 10000000.0f / mode.default_interval : 0;
         found = true;
         break;
@@ -317,25 +321,21 @@ esp_err_t open_camera(const Camera &camera, uvc_host_stream_hdl_t *stream) {
     checkpoint(StreamStart);
     err = uvc_host_stream_start(*stream);
   }
-  if (err == ESP_OK && !stop_requested) {
-    uvc_host_stream_format_t actual{};
-    err = uvc_host_stream_format_get(*stream, &actual);
-    if (err == ESP_OK) {
-      ESP_LOGI(TAG, "Negotiated format=%d %ux%u @ %.1f fps", actual.format,
-               actual.h_res, actual.v_res, actual.fps);
-      if (actual.format != UVC_VS_FORMAT_MJPEG || actual.h_res != Width || actual.v_res != Height)
-        err = ESP_ERR_NOT_SUPPORTED;
+  if (err != ESP_OK || stop_requested) return err;
+  uvc_host_stream_format_t actual{};
+  err = uvc_host_stream_format_get(*stream, &actual);
+  if (err != ESP_OK) return err;
+  ESP_LOGI(TAG, "Negotiated format=%d %ux%u @ %.1f fps", actual.format,
+           actual.h_res, actual.v_res, actual.fps);
+  if (!is_capture_format(actual.format, actual.h_res, actual.v_res))
+    return ESP_ERR_NOT_SUPPORTED;
 #if CONFIG_ARUKA_CAMERA_BENCH
-      if (err == ESP_OK) {
-        char message[96];
-        snprintf(message, sizeof(message), "U1 negotiated MJPEG %ux%u at %.1f fps",
-                 actual.h_res, actual.v_res, actual.fps);
-        aruka_diag_event("INFO", "sensor", "camera_format", message);
-      }
+  char message[96];
+  snprintf(message, sizeof(message), "U1 negotiated MJPEG %ux%u at %.1f fps",
+           actual.h_res, actual.v_res, actual.fps);
+  aruka_diag_event("INFO", "sensor", "camera_format", message);
 #endif
-    }
-  }
-  return err;
+  return ESP_OK;
 }
 
 bool decode(uint8_t *pixels) {
