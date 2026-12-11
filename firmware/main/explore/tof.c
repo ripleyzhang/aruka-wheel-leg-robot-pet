@@ -32,10 +32,15 @@ esp_err_t aruka_tof_start(void) {
   const i2c_device_config_t config = {
       .dev_addr_length = I2C_ADDR_BIT_LEN_7,
       .device_address = VL53L5CX_DEFAULT_I2C_ADDRESS >> 1,
-      .scl_speed_hz = 400000,
+      .scl_speed_hz = 100000,
+      .scl_wait_us = 10000,
   };
   err = i2c_master_probe(bus, config.device_address, 50);
-  if (err != ESP_OK) return err;
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "I2C%d probe at 0x%02x failed: %s", dock_port,
+             config.device_address, esp_err_to_name(err));
+    return err;
+  }
 
   s_tof = calloc(1, sizeof(*s_tof));
   if (!s_tof) return ESP_ERR_NO_MEM;
@@ -48,6 +53,8 @@ esp_err_t aruka_tof_start(void) {
   err = check_status("read device ID", vl53l5cx_is_alive(device, &alive));
   if (err != ESP_OK || !alive) return err == ESP_OK ? ESP_ERR_NOT_FOUND : err;
 
+  ESP_LOGI(TAG, "Device ID verified at 0x%02x; initializing at %u kHz",
+           config.device_address, (unsigned)(config.scl_speed_hz / 1000));
   err = check_status("initialize", vl53l5cx_init(device));
   if (err != ESP_OK) return err;
   err = check_status("set 4x4 resolution",

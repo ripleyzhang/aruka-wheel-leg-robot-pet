@@ -18,13 +18,15 @@ int main(void)
     assert(setenv("TZ", ARUKA_SCHEDULE_TZ, 1) == 0);
     tzset();
     // 2026-03-08 at 06:59:59Z (01:59:59 EST) and 07:00:00Z (03:00 EDT).
-    check(1772951399, 1772949600, 1, 0, 0);
-    check(1772951400, 1772951400, 1, 30, 0);
-    check(1772953199, 1772951400, 1, 30, 0);
+    for (int minute = 0; minute < 60; minute += 10) {
+        time_t key = 1772949600 + minute * 60;
+        check(key, key, 1, minute, 0);
+        check(key + 599, key, 1, minute, 0);
+    }
     check(1772953200, 1772953200, 3, 0, 1);
     // 2026-11-01 has two different local 01:30 instants.
     check(1793511000, 1793511000, 1, 30, 1);
-    check(1793512799, 1793511000, 1, 30, 1);
+    check(1793512799, 1793512200, 1, 50, 1);
     check(1793512800, 1793512800, 1, 0, 0);
     check(1793514600, 1793514600, 1, 30, 0);
 }

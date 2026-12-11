@@ -7,3 +7,7 @@ CONFIG_SR_MN_EN_MULTINET6_QUANT=y
 
 # TLS record buffers must not compete with Voice for internal contiguous memory.
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# The ToF driver uploads its firmware in 32 KiB writes (~3 s each at 100 kHz).
+CONFIG_VL53L5CX_I2C_TIMEOUT=y
+CONFIG_VL53L5CX_I2C_TIMEOUT_VALUE=5000

@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "voice/voice.h"
 #include "behavior/behavior.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 #if CONFIG_ARUKA_CAMERA_BENCH || CONFIG_ARUKA_VISION_BENCH
 #include "explore/vision.h"
@@ -19,7 +20,6 @@
 #include "motor/motor_bench.h"
 #endif
 #if CONFIG_ARUKA_TOF_BENCH
-#include "esp_timer.h"
 #include "explore/tof.h"
 #endif
 #include <string.h>
@@ -31,6 +31,7 @@ static bool s_audio_initialized;
 static bool s_behavior_ready;
 static uint32_t s_audio_token;
 static bool s_reminder_playing;
+static int64_t s_reminder_display_until_us;
 static int s_reminder_result;
 static uint32_t s_idle_generation;
 
@@ -183,14 +184,16 @@ static void play_reminder(void) {
   aruka_log_memory("before audio reminder");
   (void)aruka_set_face(ARUKA_FACE_PERSONA_ALLUKA, ARUKA_FACE_LISTENING);
   set_state(ARUKA_MODE_AUDIO_ONLY);
-  aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : "Task reminder");
   if (++s_audio_token == 0) ++s_audio_token;
   esp_err_t err = time(NULL) < s_reminder_deadline
       ? aruka_audio_play_mode(ARUKA_CLIP_REMINDER, s_audio_token) : ESP_ERR_TIMEOUT;
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Reminder audio could not start: %s", esp_err_to_name(err));
     process_event(ARUKA_MODE_EVENT_AUDIO_FAILED);
+    return;
   }
+  aruka_expression_show_voice_message(s_reminder_title[0] ? s_reminder_title : "Task reminder");
+  s_reminder_display_until_us = esp_timer_get_time() + 10000000;
 }
 
 static void play_audio_test(void) {
@@ -341,7 +344,7 @@ static void process_event(aruka_mode_event_t event) {
       __atomic_store_n(&s_reminder_result, event == ARUKA_MODE_EVENT_AUDIO_COMPLETE
           ? ARUKA_REMINDER_PLAYED : ARUKA_REMINDER_FAILED, __ATOMIC_RELEASE);
     }
-    (void)release_resources();
+    if (!s_reminder_display_until_us) (void)release_resources();
     return;
   }
   if (event == ARUKA_MODE_EVENT_TOUCH_AUDIO_TEST) {
@@ -399,6 +402,11 @@ static void manager_task(void *arg) {
             : audio_result.status == ESP_OK ? ARUKA_MODE_EVENT_AUDIO_COMPLETE
                                             : ARUKA_MODE_EVENT_AUDIO_FAILED;
       process_event(event);
+    }
+    if (s_reminder_display_until_us && esp_timer_get_time() >= s_reminder_display_until_us) {
+      s_reminder_display_until_us = 0;
+      if (s_reminder_playing) (void)aruka_expression_set_mode_ui(ARUKA_UI_AUDIO_ONLY);
+      else (void)release_resources();
     }
     if (s_state == ARUKA_MODE_VOICE_ACTIVE && !aruka_voice_is_running()) {
       ESP_LOGI(TAG, "Voice session ended after inactivity or recognition exit");

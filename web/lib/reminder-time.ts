@@ -8,7 +8,7 @@ export function easternReminderInput(instant: string): string {
 }
 
 export function easternReminderChoices(wall: string): string[] {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:(00|30)$/.test(wall)) return [];
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:[0-5]0$/.test(wall)) return [];
   return ["-04:00", "-05:00"].flatMap(offset => {
     const instant = new Date(wall + offset);
     if (!Number.isFinite(instant.getTime())) return [];

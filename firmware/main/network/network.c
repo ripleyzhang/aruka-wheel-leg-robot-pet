@@ -374,7 +374,7 @@ static void network_worker(void *arg) {
         next_command_attempt_us = 0;
       }
       if (slot == command_attempt_slot && esp_timer_get_time() >= next_command_attempt_us) {
-        ESP_LOGI(TAG, "Half-hour reminder discovery slot=%lld", (long long)slot);
+        ESP_LOGI(TAG, "Ten-minute reminder discovery slot=%lld", (long long)slot);
         if (poll_reminder_commands(slot)) last_command_slot = slot;
         else next_command_attempt_us = esp_timer_get_time() + (s_receipt.id[0] ? 0 : 5000000);
       }
