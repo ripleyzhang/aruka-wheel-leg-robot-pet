@@ -409,7 +409,9 @@ static void network_worker(void *arg) {
         reported_mode = mode;
         status_heartbeat_us = now_us + 60000000;
       }
-#if CONFIG_ARUKA_VISION_BENCH
+#if CONFIG_ARUKA_TOF_BENCH
+      const int64_t report_interval_us = 2000000;
+#elif CONFIG_ARUKA_VISION_BENCH
       const int64_t report_interval_us = 5000000;
 #else
       const int64_t report_interval_us = 15000000;

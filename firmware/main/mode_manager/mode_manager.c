@@ -94,6 +94,7 @@ static esp_err_t release_resources(void) {
   if (aruka_mode_manager_state() != ARUKA_MODE_RELEASING)
     set_state(ARUKA_MODE_RELEASING);
 #if CONFIG_ARUKA_TOF_BENCH
+  aruka_diag_tof_update(TOF_REPORT_OFF, NULL);
   esp_err_t tof_err = aruka_tof_stop();
   if (tof_err != ESP_OK) {
     ESP_LOGE(TAG, "ToF cleanup incomplete: %s", esp_err_to_name(tof_err));
@@ -222,6 +223,7 @@ static const char *s_tof_notice;
 static bool s_tof_faulted;
 
 static void explore_fault(esp_err_t err) {
+  aruka_diag_tof_update(TOF_REPORT_FAULT, NULL);
   aruka_diag_event("ERROR", "sensor", "tof_failure", "ToF initialization or acquisition failed");
   ESP_LOGW(TAG, "Explore ToF fault: %s", esp_err_to_name(err));
   s_tof_faulted = true;
@@ -242,6 +244,7 @@ static void poll_explore(void) {
     return;
   }
   s_tof_last_frame_us = frame.observed_us;
+  aruka_diag_tof_update(TOF_REPORT_ACTIVE, &frame);
   const char *notice = frame.valid_zones ? "ToF ranging - stationary" : "ToF: no valid targets";
   if ((!s_tof_notice || strcmp(s_tof_notice, notice) != 0) &&
       aruka_expression_show_explore_message(notice) == ESP_OK)
@@ -305,6 +308,7 @@ static void activate_explore(void) {
 #elif CONFIG_ARUKA_TOF_BENCH
   s_idle_notice_until = 0;
   set_state(ARUKA_MODE_ACTIVATING);
+  aruka_diag_tof_update(TOF_REPORT_WAITING, NULL);
   esp_err_t err = aruka_tof_start();
   s_tof_last_frame_us = esp_timer_get_time();
   s_tof_next_log_us = 0;

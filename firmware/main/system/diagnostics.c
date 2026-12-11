@@ -46,6 +46,17 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static EXT_RAM_BSS_ATTR diagnostic_event_t s_events[EVENT_CAPACITY];
 static unsigned s_count, s_event_sequence, s_dropped, s_mode_stack;
 static unsigned s_snapshot_sequence;
+#if CONFIG_ARUKA_TOF_BENCH
+static aruka_tof_report_state_t s_tof_state;
+static aruka_tof_frame_t s_tof_frame;
+
+void aruka_diag_tof_update(aruka_tof_report_state_t state, const aruka_tof_frame_t *frame) {
+  portENTER_CRITICAL(&s_lock);
+  s_tof_state = state;
+  s_tof_frame = frame ? *frame : (aruka_tof_frame_t){0};
+  portEXIT_CRITICAL(&s_lock);
+}
+#endif
 static char s_boot_id[37];
 // Solely owned by the serialized network worker. Keep it out of the TLS heap.
 static EXT_RAM_BSS_ATTR diagnostic_event_t s_batch[EVENT_BATCH];
@@ -89,6 +100,9 @@ void aruka_diag_event(const char *level, const char *module, const char *type,
 bool aruka_diag_pending(void) {
   portENTER_CRITICAL(&s_lock);
   bool pending = s_count != 0;
+#if CONFIG_ARUKA_TOF_BENCH
+  pending = pending || s_tof_state == TOF_REPORT_ACTIVE;
+#endif
   portEXIT_CRITICAL(&s_lock);
   return pending;
 }
@@ -114,6 +128,10 @@ bool aruka_diag_publish(aruka_mode_state_t mode, aruka_http_response_t *response
   unsigned count = s_count < EVENT_BATCH ? s_count : EVENT_BATCH;
   unsigned dropped = s_dropped;
   memcpy(s_batch, s_events, count * sizeof(*s_batch));
+#if CONFIG_ARUKA_TOF_BENCH
+  const aruka_tof_report_state_t tof_state = s_tof_state;
+  const aruka_tof_frame_t tof = s_tof_frame;
+#endif
   portEXIT_CRITICAL(&s_lock);
 
 #if CONFIG_ARUKA_CAMERA_BENCH
@@ -129,6 +147,10 @@ bool aruka_diag_publish(aruka_mode_state_t mode, aruka_http_response_t *response
   snprintf(components, sizeof(components), ",\"components\":{\"camera\":\"%s\",\"object_detector\":\"%s\"}",
            camera_active ? "ACTIVE" : "OFF", has_frame ? "ACTIVE" :
            !strcmp(detector, "failure") ? "FAULT" : !strcmp(detector, "off") ? "OFF" : "INITIALIZING");
+#elif CONFIG_ARUKA_TOF_BENCH
+  static const char *const tof_components[] = {"OFF", "INITIALIZING", "ACTIVE", "FAULT"};
+  char components[48];
+  snprintf(components, sizeof(components), ",\"components\":{\"vl53l5cx\":\"%s\"}", tof_components[tof_state]);
 #else
   const char *components = "";
 #endif
@@ -150,6 +172,29 @@ bool aruka_diag_publish(aruka_mode_state_t mode, aruka_http_response_t *response
       __atomic_load_n(&s_mode_stack, __ATOMIC_RELAXED), components);
   if (used < 0 || (size_t)used >= sizeof(s_body)) return false;
   const int64_t now_us = esp_timer_get_time();
+#if CONFIG_ARUKA_TOF_BENCH
+  static const char *const tof_states[] = {"off", "waiting", "active", "fault"};
+  int tof_part = snprintf(s_body + used, sizeof(s_body) - used,
+                          ",\"tof\":{\"state\":\"%s\"", tof_states[tof_state]);
+  if (tof_part < 0 || (size_t)tof_part >= sizeof(s_body) - used) return false;
+  used += tof_part;
+  if (tof_state == TOF_REPORT_ACTIVE) {
+    tof_part = snprintf(s_body + used, sizeof(s_body) - used, ",\"age_ms\":%lld,\"distance_mm\":[",
+                        (long long)((now_us - tof.observed_us) / 1000));
+    if (tof_part < 0 || (size_t)tof_part >= sizeof(s_body) - used) return false;
+    used += tof_part;
+    for (unsigned zone = 0; zone < ARUKA_TOF_ZONES; ++zone) {
+      const bool valid = (tof.valid_zones & (1u << zone)) != 0;
+      tof_part = valid
+          ? snprintf(s_body + used, sizeof(s_body) - used, "%s%d", zone ? "," : "", tof.distance_mm[zone])
+          : snprintf(s_body + used, sizeof(s_body) - used, "%snull", zone ? "," : "");
+      if (tof_part < 0 || (size_t)tof_part >= sizeof(s_body) - used) return false;
+      used += tof_part;
+    }
+    s_body[used++] = ']';
+  }
+  s_body[used++] = '}';
+#endif
 #if CONFIG_ARUKA_VISION_BENCH
   int extra = snprintf(s_body + used, sizeof(s_body) - used,
       ",\"detection\":{\"state\":\"%s\",\"source\":\"%s\"",

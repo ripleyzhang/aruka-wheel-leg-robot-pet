@@ -49,6 +49,14 @@ const detectionReport = z.union([
     && report.latency_ms <= report.completed_ms - report.capture_ms
     && (report.state === "detected") === (report.objects.length > 0)),
 ]);
+const tofReport = z.union([
+  z.strictObject({ state: z.enum(["off", "waiting", "fault"]) }),
+  z.strictObject({
+    state: z.literal("active"),
+    age_ms: counter,
+    distance_mm: z.array(z.number().int().min(1).max(32767).nullable()).length(16),
+  }),
+]);
 export const monitorSnapshotSchema = z.strictObject({
   version: z.literal(1),
   recorded_at: timestamp,
@@ -71,6 +79,7 @@ export const monitorSnapshotSchema = z.strictObject({
     mode_stack_hwm: counter,
   }),
   detection: detectionReport.optional(),
+  tof: tofReport.optional(),
   components: z.partialRecord(z.enum([
     "camera", "object_detector", "vl53l5cx", "rgb", "pan_servo", "tilt_servo",
     "mcp23017", "pca9685", "chassis_motor_controller",
