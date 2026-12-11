@@ -72,8 +72,8 @@ static const struct {
   const char * phrase;
   aruka_event_type_t event;
 } s_commands[] = {
-    {"COMPLETE TASK", ARUKA_EVENT_TASK_COMPLETION_REQUESTED},
-    {"NEXT TASK", ARUKA_EVENT_NEXT_TASK_REQUESTED},
+    {"COMPLETE", ARUKA_EVENT_TASK_COMPLETION_REQUESTED},
+    {"NEXT", ARUKA_EVENT_NEXT_TASK_REQUESTED},
     {"GRANT WISH", ARUKA_EVENT_REWARD_CLAIM_REQUESTED},
     {"THANK YOU", ARUKA_EVENT_PRAISE_RECEIVED},
 };
@@ -399,7 +399,7 @@ static void voice_detect_task(void * arg) {
 
   xEventGroupSetBits(s_ready, DETECT_READY);
   ESP_LOGI(TAG, "Voice LOADING");
-  // Exactly one initial load per activation. NEXT TASK is dispatched only
+  // Exactly one initial load per activation. NEXT is dispatched only
   // through the recognized command event, never through this loop itself.
   if (wait_for_feedback() && post_round_event(ARUKA_EVENT_VOICE_LOAD)) {
     while (wait_for_feedback()) {

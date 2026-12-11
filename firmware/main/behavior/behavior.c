@@ -200,7 +200,7 @@ static void present_voice_result(aruka_voice_api_result_t result) {
     case ARUKA_API_COMPLETE:
       s_voice.task = TASK_NONE;
       ESP_LOGI(TAG,
-               "Completed UUID=%s; kept cursor order=%ld; awaiting NEXT TASK",
+               "Completed UUID=%s; kept cursor order=%ld; awaiting NEXT",
                s_voice.cursor.id,
                (long)s_voice.cursor.sort_order);
       snprintf(notice,
