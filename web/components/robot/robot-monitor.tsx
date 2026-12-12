@@ -51,19 +51,17 @@ const tofBands = [
   ["No valid reading", "border-neutral-200 bg-neutral-100 text-neutral-500"],
 ] as const;
 
-function TofStatus({snapshot, fresh, clock}: {snapshot: Snapshot | null | undefined; fresh: boolean; clock: number}) {
-  const report = snapshot?.tof;
-  const age = snapshot && report?.state === "active"
-    ? report.age_ms + Math.max(0, clock - Date.parse(snapshot.received_at)) : 0;
-  const active = report?.state === "active" && fresh && age <= TOF_MAX_AGE_MS;
-  const distances = active ? tofZones.map(zone => report.distance_mm[zone]) : tofZones.map(() => null);
+function TofStatus({report, fresh, age}: {report: Snapshot["tof"]; fresh: boolean; age: number}) {
+  const active = report?.state === "active" && fresh;
+  const distances = tofZones.map(zone => active ? report.distance_mm[zone] : null);
   const nearest = distances.reduce<number | null>((min, distance) =>
     distance === null ? min : min === null ? distance : Math.min(min, distance), null);
-  const message = active ? nearest === null ? "No valid targets" : `Nearest ${nearest / 10} cm`
-    : report?.state === "active" || (report && !fresh) ? "Readings are stale"
-      : report?.state === "fault" ? "Sensor fault"
-        : report?.state === "waiting" ? "Waiting for the first reading"
-          : report?.state === "off" ? "ToF is off" : "No ToF report yet";
+  let message = "No ToF report yet";
+  if (active) message = nearest === null ? "No valid targets" : `Nearest ${nearest / 10} cm`;
+  else if (report && !fresh) message = "Readings are stale";
+  else if (report?.state === "fault") message = "Sensor fault";
+  else if (report?.state === "waiting") message = "Waiting for the first reading";
+  else if (report?.state === "off") message = "ToF is off";
 
   return (
     <section className="panel min-w-0" aria-labelledby="tof-title">
@@ -97,12 +95,6 @@ function TofStatus({snapshot, fresh, clock}: {snapshot: Snapshot | null | undefi
       </div>
     </section>
   );
-}
-
-function detectionAge(snapshot: Snapshot, clock: number) {
-  const report = snapshot.detection;
-  return report && "age_ms" in report
-    ? report.age_ms + Math.max(0, clock - Date.parse(snapshot.received_at)) : 0;
 }
 
 function DetectionStatus({snapshot, age, expired}: {snapshot: Snapshot; age: number; expired: boolean}) {
@@ -168,8 +160,13 @@ export function RobotMonitor() {
   const fresh = !status.isError && clock - status.dataUpdatedAt <= 30000
     && snapshot?.freshness === "fresh" ? snapshot : null;
 
-  const age = fresh ? detectionAge(fresh, clock) : 0;
+  const sinceReceipt = snapshot ? Math.max(0, clock - Date.parse(snapshot.received_at)) : 0;
+  const tof = snapshot?.tof;
+  const tofAge = tof?.state === "active" ? tof.age_ms + sinceReceipt : 0;
+  const tofFresh = Boolean(fresh) && (tof?.state !== "active" || tofAge <= TOF_MAX_AGE_MS);
+
   const report = fresh?.detection;
+  const age = report && "age_ms" in report ? report.age_ms + sinceReceipt : 0;
   const expired = report && "completed_ms" in report
     ? age - (report.completed_ms - report.capture_ms) > (report.source === "static" ? 30000 : 12000)
     : false;
@@ -178,7 +175,7 @@ export function RobotMonitor() {
     <>
       <h1 className="mb-7 text-3xl font-semibold tracking-tight">Robot Monitor</h1>
       <div className="grid items-start gap-4 md:grid-cols-[minmax(0,1fr)_minmax(14rem,18rem)]">
-        <TofStatus snapshot={snapshot} fresh={Boolean(fresh)} clock={clock} />
+        <TofStatus report={tof} fresh={tofFresh} age={tofAge} />
         <section className="panel min-w-0" aria-labelledby="module-status-title">
           <h2 id="module-status-title" className="mb-2 text-lg font-semibold">Connection Status</h2>
           {status.isPending ? (
@@ -196,9 +193,7 @@ export function RobotMonitor() {
                 {components.map(([key, label]) => {
                   const state = fresh?.components?.[key];
                   const staleDetection = expired && (key === "camera" || key === "object_detector");
-                  const tof = fresh?.tof;
-                  const staleTof = key === "vl53l5cx" && fresh && tof?.state === "active" &&
-                    tof.age_ms + Math.max(0, clock - Date.parse(fresh.received_at)) > TOF_MAX_AGE_MS;
+                  const staleTof = key === "vl53l5cx" && !tofFresh;
                   return <ModuleStatus key={key} label={label}
                     on={!staleDetection && !staleTof && (state === "READY" || state === "ACTIVE")} />;
                 })}

@@ -2,12 +2,13 @@
 import { useMutation,useQuery,useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
 import type { Task,TaskCategory } from "@/types/domain";
+import { pointsBalanceKey, refreshWhileVisible } from "./query-options";
 type TaskFields=Pick<Task,"title"|"category"|"due_date"|"scheduled_date"|"reward_points"|"reminder_time">;
 const key=["tasks"];
-export function useTasks(){return useQuery({queryKey:key,queryFn:()=>api<Task[]>("/api/tasks"),refetchInterval:()=>typeof document!=="undefined"&&document.visibilityState==="visible"?15000:false});}
+export function useTasks(){return useQuery({queryKey:key,queryFn:()=>api<Task[]>("/api/tasks"),refetchInterval:refreshWhileVisible});}
 export function useTaskActions(){
   const client=useQueryClient();
-  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:key}),client.invalidateQueries({queryKey:["points","balance"]})]);};
+  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:key}),client.invalidateQueries({queryKey:pointsBalanceKey})]);};
   const save=useMutation({mutationFn:({input,id}:{input:TaskFields;id?:string})=>api<Task>(id?`/api/tasks/${id}`:"/api/tasks",id?"PATCH":"POST",input),onSuccess:refresh});
   const remove=useMutation({mutationFn:(id:string)=>api(`/api/tasks/${id}`,"DELETE"),onSuccess:refresh});
   const start=useMutation({mutationFn:(id:string)=>api<Task>(`/api/tasks/${id}/start`,"POST"),onSuccess:refresh});

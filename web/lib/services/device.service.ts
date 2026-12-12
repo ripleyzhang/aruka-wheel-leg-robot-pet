@@ -20,7 +20,9 @@ export async function saveEvents(deviceId:string,events:DeviceEventInput[]){
   const rows=events.map(e=>({device_id:deviceId,client_event_id:e.event_id,timestamp:e.timestamp,level:e.level,module:e.module,
     event_type:e.event_type,message:e.message,metadata:(e.metadata??null) as Json|null}));
   const {data,error}=await getDatabase().from("robot_events").upsert(rows,{onConflict:"device_id,client_event_id",ignoreDuplicates:true}).select("id");
-  if(error)dbError(error);return {accepted:data?.length??0,duplicates:events.length-(data?.length??0)};
+  if(error)dbError(error);
+  const accepted = data?.length ?? 0;
+  return {accepted, duplicates: events.length - accepted};
 }
 export async function saveMonitorSnapshot(deviceId: string, snapshot: MonitorSnapshot, receivedAt: string) {
   const {error} = await getDatabase().from("robot_devices").update({
@@ -60,8 +62,7 @@ export async function deviceCommands(deviceId:string, remindersOnly = false){
 }
 export async function acknowledgeCommand(deviceId:string,id:string){
   const {data,error}=await getDatabase().rpc("ack_robot_command",{p_command_id:id,p_device_id:deviceId});if(error)dbError(error);
-  const row=data as {status:string;id:string};if(row.status==="expired")throw new AppError("COMMAND_EXPIRED","Command has expired.",409);
-  return {id:row.id,status:row.status};
+  return commandReceipt(data);
 }
 export async function grantReminderPlayback(deviceId:string,id:string){
   const {data,error}=await getDatabase().rpc("grant_reminder_playback",{p_device_id:deviceId,p_command_id:id});
@@ -70,6 +71,10 @@ export async function grantReminderPlayback(deviceId:string,id:string){
 }
 export async function finishCommand(deviceId:string,id:string,status:"executed"|"failed",result:Record<string,unknown>){
   const {data,error}=await getDatabase().rpc("finish_robot_command",{p_command_id:id,p_device_id:deviceId,p_status:status,p_result:result as Json});if(error)dbError(error);
+  return commandReceipt(data);
+}
+
+function commandReceipt(data: Json) {
   const row=data as {status:string;id:string};if(row.status==="expired")throw new AppError("COMMAND_EXPIRED","Command has expired.",409);
   return {id:row.id,status:row.status};
 }

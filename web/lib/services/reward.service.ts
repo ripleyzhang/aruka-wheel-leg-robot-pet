@@ -6,13 +6,14 @@ import type { Reward,PointsTransaction } from "@/types/domain";
 import type { RewardInput } from "@/lib/validation/reward";
 type Row=Database["public"]["Tables"]["rewards"]["Row"];
 type RewardProjection=Pick<Row,"id"|"title"|"points_cost"|"status"|"sort_order">;
+const columns = "id,title,points_cost,status,sort_order,deleted_at";
 function map(row:RewardProjection):Reward{return {id:row.id,title:row.title,points_cost:row.points_cost,status:row.status,sort_order:row.sort_order};}
 export async function listRewards():Promise<Reward[]>{
-  const {data,error}=await getDatabase().from("rewards").select("id,title,points_cost,status,sort_order,deleted_at").is("deleted_at",null).order("sort_order").order("id");
+  const {data,error}=await getDatabase().from("rewards").select(columns).is("deleted_at",null).order("sort_order").order("id");
   if(error)dbError(error);return (data as RewardProjection[]).map(map);
 }
 export async function getReward(id:string):Promise<Reward>{
-  const {data,error}=await getDatabase().from("rewards").select("id,title,points_cost,status,sort_order,deleted_at").eq("id",id).is("deleted_at",null).maybeSingle();
+  const {data,error}=await getDatabase().from("rewards").select(columns).eq("id",id).is("deleted_at",null).maybeSingle();
   if(error)dbError(error);if(!data)throw new AppError("NOT_FOUND","Reward not found.",404);return map(data as Row);
 }
 export async function createReward(input:RewardInput):Promise<Reward>{

@@ -2,11 +2,12 @@ import { z } from "zod";
 import { authenticateDevice } from "@/lib/device/auth";
 import { fail, ok } from "@/lib/api/responses";
 import { getNextPendingTask } from "@/lib/services/task.service";
+import { taskCategorySchema, taskId } from "@/lib/validation/task";
 
 const cursor = z.strictObject({
-  category: z.enum(["coursework", "work", "daily_life"]),
+  category: taskCategorySchema,
   sort_order: z.coerce.number().int().min(-2147483648).max(2147483647),
-  id: z.uuid(),
+  id: taskId,
 });
 
 export async function GET(request: Request) {

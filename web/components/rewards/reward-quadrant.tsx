@@ -10,9 +10,11 @@ import { Label } from "@/components/ui/label";
 import { Dialog,DialogContent,DialogDescription,DialogFooter,DialogHeader,DialogTitle } from "@/components/ui/dialog";
 import { usePointsBalance } from "@/hooks/use-points-balance";
 import { useRewardActions,useRewards } from "@/hooks/use-rewards";
+import { pointsTransactionsKey, workspaceRefreshMs } from "@/hooks/query-options";
 import type { PointsTransaction,Reward } from "@/types/domain";
 
 type Filter="available"|"redeemed"|"all";
+const ledgerPageSize = 20;
 function RewardEditor({open,onOpenChange,reward,onSave,pending}:{open:boolean;onOpenChange:(open:boolean)=>void;reward?:Reward;onSave:(input:{title:string;points_cost:number})=>Promise<void>;pending:boolean}){
   const [title,setTitle]=useState(reward?.title??""),[cost,setCost]=useState(reward?String(reward.points_cost):""),[error,setError]=useState("");
   const submit=async(event:React.FormEvent<HTMLFormElement>)=>{event.preventDefault();const points_cost=Number(cost);if(!title.trim()){setError("Enter a reward title.");return;}if(!Number.isSafeInteger(points_cost)||points_cost<=0){setError("Points cost must be a positive whole number.");return;}try{await onSave({title:title.trim(),points_cost});onOpenChange(false);}catch(e){setError(e instanceof Error?e.message:"Could not save reward.");}};
@@ -27,12 +29,12 @@ export function RewardQuadrant(){
   const [ledgerOpen, setLedgerOpen] = useState(false);
   const [ledgerOffset, setLedgerOffset] = useState(0);
   const ledger = useQuery({
-    queryKey: ["points", "transactions", ledgerOffset],
+    queryKey: [...pointsTransactionsKey, ledgerOffset],
     queryFn: () => api<{ items: PointsTransaction[]; has_more: boolean }>(
-      `/api/points/transactions?limit=20&offset=${ledgerOffset}`,
+      `/api/points/transactions?limit=${ledgerPageSize}&offset=${ledgerOffset}`,
     ),
     enabled: ledgerOpen,
-    refetchInterval: 15000,
+    refetchInterval: workspaceRefreshMs,
   });
   const move = async (id: string, direction: -1 | 1) => {
     const expectedIds = available.map(reward => reward.id);
@@ -71,8 +73,8 @@ export function RewardQuadrant(){
           <time className="quiet ml-2" dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString()}</time>
         </li>)}</ul> : <p>No points transactions.</p>}
       <div className="flex gap-2">
-        <Button size="sm" variant="outline" disabled={ledgerOffset === 0} onClick={() => setLedgerOffset(offset => offset - 20)}>Newer</Button>
-        <Button size="sm" variant="outline" disabled={!ledger.data?.has_more} onClick={() => setLedgerOffset(offset => offset + 20)}>Older</Button>
+        <Button size="sm" variant="outline" disabled={ledgerOffset === 0} onClick={() => setLedgerOffset(offset => offset - ledgerPageSize)}>Newer</Button>
+        <Button size="sm" variant="outline" disabled={!ledger.data?.has_more} onClick={() => setLedgerOffset(offset => offset + ledgerPageSize)}>Older</Button>
       </div>
     </div>}
     <RewardEditor key={`${editing?.id??"new"}:${editorRevision}`} open={editorOpen} onOpenChange={setEditorOpen} reward={editing} onSave={save} pending={actions.create.isPending||actions.update.isPending}/>

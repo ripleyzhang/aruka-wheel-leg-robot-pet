@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const category = z.enum(["coursework", "work", "daily_life"]);
+export const taskCategorySchema = z.enum(["coursework", "work", "daily_life"]);
 const uuid = z.uuid();
 const date = z.union([z.null(), z.iso.date().refine(value => {
   const parsed = new Date(`${value}T00:00:00Z`);
@@ -8,7 +8,7 @@ const date = z.union([z.null(), z.iso.date().refine(value => {
 }, "Invalid calendar date")]);
 const reminder = z.union([z.null(), z.iso.datetime({offset:true})]);
 const fields = {
-  title:z.string().trim().min(1).max(200), category,
+  title:z.string().trim().min(1).max(200), category:taskCategorySchema,
   due_date:date, scheduled_date:date, reward_points:z.number().int().min(0).max(2147483647),
   reminder_time:reminder,
 };
@@ -18,7 +18,7 @@ export const createTaskSchema = z.strictObject({
 });
 export const updateTaskSchema = z.strictObject(fields);
 export const reorderTaskSchema = z.strictObject({
-  task_id:uuid, target_category:category, before_id:uuid.nullable(),
+  task_id:uuid, target_category:taskCategorySchema, before_id:uuid.nullable(),
   expected_source_ids:z.array(uuid).max(1000), expected_target_ids:z.array(uuid).max(1000),
 }).refine(v=>new Set(v.expected_source_ids).size===v.expected_source_ids.length
   && new Set(v.expected_target_ids).size===v.expected_target_ids.length, "Duplicate task IDs");

@@ -89,11 +89,14 @@ export async function startTaskForDevice(id:string):Promise<Task> {
 }
 export async function completeTask(id:string):Promise<{task:Task;points_balance:number}> {
   const {data,error}=await getDatabase().rpc("complete_task_with_feedback",{p_task_id:id});if(error)dbError(error);
-  if(!data||typeof data!=="object"||Array.isArray(data)||!("task" in data)||!("points_balance" in data)) throw new AppError("DATABASE_ERROR","Unexpected completion result.",500);
-  return {task:rowResult(data.task),points_balance:Number(data.points_balance)};
+  return completionResult(data);
 }
 export async function completeTaskForDevice(id:string):Promise<{task:Task;points_balance:number}> {
   const {data,error}=await getDatabase().rpc("complete_task",{task_id:id});if(error)dbError(error);
+  return completionResult(data);
+}
+
+function completionResult(data: unknown) {
   if(!data||typeof data!=="object"||Array.isArray(data)||!("task" in data)||!("points_balance" in data))throw new AppError("DATABASE_ERROR","Unexpected completion result.",500);
   return {task:rowResult(data.task),points_balance:Number(data.points_balance)};
 }
